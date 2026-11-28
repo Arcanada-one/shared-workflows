@@ -30,6 +30,10 @@ on:
           'dist/apps/crm' (NX), so only the compiled bundle reaches the webroot,
           not sources + node_modules. Fixed value from the caller (INFRA-0331), not
           user input; a `..` traversal guard runs before install (Security S5).
+          The install refuses (and leaves the live webroot untouched) when the
+          files to be published include a dot-named entry other than a
+          `.well-known/` directory. With the default '.' that includes a root
+          `.gitignore`.
         required: false
         type: string
         default: "."
@@ -168,6 +172,9 @@ jobs:
           case "${PUBLISH_DIR}" in
             /*|*..*) echo "::error::publish_dir '${PUBLISH_DIR}' is absolute or contains '..' — refusing (Security S5)"; exit 1 ;;
           esac
+          # The sync first refuses dot-named entries (all but a .well-known/
+          # directory) among the files it would copy; `set -e` then stops this
+          # step before the live webroot is touched.
           bash .shared-workflows/scripts/sync-publish-tree.sh "./${PUBLISH_DIR}" "${next}"
           # Preserve server-side runtime secrets that live IN the webroot but are
           # NOT in the repo (they are gitignored — e.g. a production .env carrying
