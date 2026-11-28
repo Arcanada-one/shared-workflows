@@ -7,7 +7,10 @@
   `.gitignore`, a tool directory, `.DS_Store`). Only a real `.well-known/`
   directory is allowed, and dot names inside it are refused too. Refusal lists
   the paths, never contents, and happens before the live webroot is touched.
-  Directories the sync never copied are still skipped. **Breaking for a caller
+  Directories the sync never copied are still skipped in the source. The binding
+  check runs on the staged tree, which is created anew for every run (`mktemp -d`,
+  no per-commit path) and must pass in full before the live webroot is renamed.
+  Every symbolic link in the payload is refused. **Breaking for a caller
   whose publish tree holds such an entry, once it moves its pin here**: with
   `publish_dir: .` a root `.gitignore` is enough. A build can remove the entry or
   publish a subdirectory. A publish directory that is itself a symbolic link is

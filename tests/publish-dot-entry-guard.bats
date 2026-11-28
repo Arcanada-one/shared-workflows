@@ -80,12 +80,14 @@ refused_with() {
   refused_with ".git"
 }
 
-@test "guard does not follow symbolic links" {
+@test "guard refuses an ordinary symbolic link and does not follow it" {
   mkdir -p "$BATS_TEST_TMPDIR/outside"
   printf x > "$BATS_TEST_TMPDIR/outside/.env"
   ln -s "$BATS_TEST_TMPDIR/outside" "$SITE/linked"
   sync_site
-  [ "$status" -eq 0 ] && [ -L "$DEST/linked" ]
+  refused_with "linked (symbolic link)" \
+    && [ "$(grep -c '^refused: ' <<<"$output")" -eq 1 ] \
+    && [[ "$output" != *"$BATS_TEST_TMPDIR/outside"* ]]
 }
 
 @test "guard skips exactly the directories the sync never copies" {
@@ -150,7 +152,7 @@ refused_with() {
   printf '#!/bin/sh\nexit 1\n' > "$BATS_TEST_TMPDIR/bin/find"
   chmod +x "$BATS_TEST_TMPDIR/bin/find"
   run env PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$SYNC_SCRIPT" "$SITE" "$DEST"
-  [ "$status" -eq 1 ] && [[ "$output" == *"could not read the whole publish tree"* ]] && [ ! -e "$DEST" ]
+  [ "$status" -eq 1 ] && [[ "$output" == *"could not read the whole publish source"* ]] && [ ! -e "$DEST" ]
 }
 
 @test "workflow runs the guarded sync before it touches the live webroot" {

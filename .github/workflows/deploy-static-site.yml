@@ -31,9 +31,9 @@ on:
           not sources + node_modules. Fixed value from the caller (INFRA-0331), not
           user input; a `..` traversal guard runs before install (Security S5).
           The install refuses (and leaves the live webroot untouched) when the
-          files to be published include a dot-named entry other than a
-          `.well-known/` directory. With the default '.' that includes a root
-          `.gitignore`.
+          tree that would become live holds a dot-named entry other than a
+          `.well-known/` directory, or any symbolic link. With the default '.'
+          that includes a root `.gitignore`.
         required: false
         type: string
         default: "."
@@ -161,7 +161,6 @@ jobs:
           # table by the caller — not free user input (Security Mandate S5).
           dst="/var/www/${WEBROOT}"
           sha="${GITHUB_SHA::8}"
-          next="${dst}.next.${sha}"
           # Re-assert the publish_dir traversal guard here (defence in depth — this
           # step runs even if the build-stamp step is ever reordered/removed). rsync
           # the CONTENTS of ${PUBLISH_DIR}/ into the webroot: '.' (default) = repo
@@ -172,10 +171,20 @@ jobs:
           case "${PUBLISH_DIR}" in
             /*|*..*) echo "::error::publish_dir '${PUBLISH_DIR}' is absolute or contains '..' — refusing (Security S5)"; exit 1 ;;
           esac
-          # The sync first refuses dot-named entries (all but a .well-known/
-          # directory) among the files it would copy; `set -e` then stops this
-          # step before the live webroot is touched.
+          # A new staging directory for every run, beside the webroot so that the
+          # install stays a rename. A per-commit path could be left over from an
+          # earlier run, and rsync keeps excluded names that are already there.
+          next="$(mktemp -d "${dst}.next.XXXXXXXX")"
+          # Until the staged tree has passed, any failure removes this run's staging.
+          trap 'chmod -R u+rwX -- "${next}" 2>/dev/null || true; rm -rf -- "${next}"' EXIT
+          # The sync refuses dot-named entries (all but a .well-known/ directory)
+          # and symbolic links, first in the source and then, bindingly, in the
+          # staged tree; `set -e` then stops this step before the live webroot is
+          # touched.
           bash .shared-workflows/scripts/sync-publish-tree.sh "./${PUBLISH_DIR}" "${next}"
+          # From here on the staging directory is the verified new site: keep it if
+          # a later rename fails.
+          trap - EXIT
           # Preserve server-side runtime secrets that live IN the webroot but are
           # NOT in the repo (they are gitignored — e.g. a production .env carrying
           # DB credentials). The repo payload has no .env, so a plain replace would
