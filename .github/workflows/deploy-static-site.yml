@@ -108,15 +108,6 @@ jobs:
       group: deploy-${{ inputs.domain }}
       cancel-in-progress: false
     steps:
-      - name: Preflight Python 3
-        shell: bash
-        run: |
-          set -euo pipefail
-          if ! command -v python3 >/dev/null 2>&1 || ! python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 6))'; then
-            echo "::error::python3 >= 3.6 is required on the site deploy runner." >&2
-            exit 1
-          fi
-
       - name: Checkout site content
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -272,6 +263,10 @@ jobs:
           fi
           [[ "$current" == true ]]
           if [[ -n "${PUBLIC_SOURCE_REPOSITORY:-}" ]]; then
+            if ! command -v python3 >/dev/null 2>&1; then
+              echo "::error::python3 is required on the site deploy runner to validate the caller main ref." >&2
+              exit 1
+            fi
             public_current="$(python3 -I .shared-workflows/scripts/check-public-source-main.py \
               "$PUBLIC_SOURCE_REPOSITORY" "${PUBLIC_SOURCE_SHA:-}" "$GITHUB_EVENT_NAME")"
             if [[ "$public_current" == false ]]; then

@@ -54,7 +54,8 @@ install_step() {
   printf '%s\n' "$RELEASE_SHA" > "$WORK/SOURCE_COMMIT"
   run env RELEASE_SHA="$RELEASE_SHA" WEBROOT=site PUBLISH_DIR=. GITHUB_SHA="${CALLER_SHA:-0123456789abcdef0123456789abcdef01234567}" \
     GITHUB_API_URL=https://api.github.com GITHUB_REPOSITORY=example/site GITHUB_REF="${CALLER_REF:-refs/heads/main}" \
-    GITHUB_EVENT_NAME="${CALLER_EVENT:-push}" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    GITHUB_EVENT_NAME="${CALLER_EVENT:-push}" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" \
+    PATH="${INSTALL_PATH:-$BATS_TEST_TMPDIR/bin:$PATH}" \
     CALLER_MAIN_TOKEN_JSON='"synthetic_install_token"' caller_main_token_json=synthetic_ambient \
     PUBLIC_SOURCE_REPOSITORY="${PUBLIC_SOURCE_REPOSITORY:-}" PUBLIC_SOURCE_SHA="${PUBLIC_SOURCE_SHA:-}" \
     /bin/bash -c 'cd "$1" && /bin/bash -ax "$2"' _ "$WORK" "$STEP"
@@ -174,6 +175,23 @@ public_source_skip_preserves_origin() {
   export PUBLIC_TRANSPORT_ERROR=false PUBLIC_HTTP_STATUS=302
   install_step
   live_site_untouched
+  [ ! -s "$BATS_TEST_TMPDIR/install-output" ]
+  [ -z "$(ls -A "$GENERATION_DIRECTORY")" ]
+}
+
+@test "missing Python fails before a public ref request and leaves the live webroot untouched" {
+  public_source_fixture
+  export INSTALL_PATH="$BATS_TEST_TMPDIR/bin"
+  local tool
+  for tool in bash chmod cp find flock mkdir mktemp rm stat mv; do
+    ln -s "$(command -v "$tool")" "$INSTALL_PATH/$tool"
+  done
+  install_step
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"python3 is required on the site deploy runner to validate the caller main ref."* ]]
+  [ "$(cat "$STAGING_CHILD")" = "clean staging child" ]
+  live_site_untouched
+  [ ! -e "$PUBLIC_CALL" ]
   [ ! -s "$BATS_TEST_TMPDIR/install-output" ]
   [ -z "$(ls -A "$GENERATION_DIRECTORY")" ]
 }
