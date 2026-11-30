@@ -51,22 +51,32 @@ on:
         required: false
         type: string
         default: http
+      public_source_sha:
+        description: Optional full public source SHA for cross-repository builds. Defaults to the caller commit.
+        required: false
+        type: string
+        default: ""
       cloudflare_purge:
         description: >
           Post-deploy Cloudflare cache purge mode. `required` (default) fails the
-          job when CF_API_TOKEN is not forwarded — callers must pass
-          `secrets.CF_API_TOKEN` (or inherit it). `optional` keeps the legacy
-          fail-soft skip when the secret is absent. `off` skips purge entirely.
+          job when the token is missing or the zone cannot be found. `optional`
+          allows a missing token or an empty zone result. `off` skips purge.
         required: false
         type: string
         default: required
+      cloudflare_zone:
+        description: >
+          Use `auto` (default) to look up the deployed domain's zone. Set `none`
+          only for non-Cloudflare domains in optional or off mode.
+        required: false
+        type: string
+        default: auto
     secrets:
       # Declared optional at the secrets: schema level so callers can use
       # `secrets: inherit` or an explicit map. With cloudflare_purge=required
-      # (the default), a missing CF_API_TOKEN fails the purge step — callers must
-      # forward it. Ops Bot notification remains fail-soft when absent.
+      # and cloudflare_zone=auto (the defaults), callers must forward the token.
       CF_API_TOKEN:
-        description: Cloudflare API token (Zone.Zone:Read + Cache Purge:Purge) for the post-deploy cache purge. Required unless cloudflare_purge is optional/off.
+        description: Cloudflare API token (Zone.Zone:Read + Cache Purge:Purge) for the post-deploy cache purge. Required in required purge mode with cloudflare_zone=auto.
         required: false
       OPSBOT_URL:
         description: Ops Bot events endpoint for failure notifications. Optional.
@@ -99,7 +109,23 @@ jobs:
           ref: ${{ job.workflow_sha }}
           path: .shared-workflows
 
+      - name: Check caller main before deployment authorization
+        id: freshness
+        env:
+          CALLER_MAIN_TOKEN_JSON: ${{ toJSON(github.token) }}
+        run: |
+          set +x
+          set +a
+          unset caller_main_token_json
+          caller_main_token_json="${CALLER_MAIN_TOKEN_JSON:-}"
+          unset CALLER_MAIN_TOKEN_JSON
+          set -euo pipefail
+          current="$(bash .shared-workflows/scripts/check-site-main.sh <<< "$caller_main_token_json")"
+          [[ "$current" == true || "$current" == false ]]
+          printf 'current=%s\n' "$current" >> "$GITHUB_OUTPUT"
+
       - name: Check disk capacity before build
+        if: steps.freshness.outputs.current == 'true'
         run: bash .shared-workflows/scripts/check-disk.sh "$GITHUB_WORKSPACE"
 
       - name: Set up Node.js (only when a build is requested)
@@ -107,7 +133,7 @@ jobs:
         # `npm ci && npm run build:css` (datarim.club Tailwind) needs it. setup-node
         # provisions Node into the runner toolcache on demand. Skipped entirely for
         # the static sites (no build input), so it costs nothing there.
-        if: inputs.build != ''
+        if: steps.freshness.outputs.current == 'true' && inputs.build != ''
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           # Default 24.22.1 is the patched Node 24 build (October 2026 security
@@ -116,51 +142,62 @@ jobs:
           node-version: ${{ inputs.node_version }}
 
       - name: Optional build step
-        if: inputs.build != ''
+        if: steps.freshness.outputs.current == 'true' && inputs.build != ''
         run: ${{ inputs.build }}
 
       - name: Footer build-stamp (build-info.php)
+        if: steps.freshness.outputs.current == 'true'
+        id: stamp
         env:
-          GITHUB_SHA: ${{ github.sha }}
           PUBLISH_DIR: ${{ inputs.publish_dir }}
+          PUBLIC_SOURCE_SHA: ${{ inputs.public_source_sha }}
         run: |
           set -euo pipefail
-          # Parity with Projects/Websites/deploy.sh write_build_stamp: stamp the
-          # short HEAD SHA of THIS site repo into build-info.php so the footer can
-          # render it and the ecosystem drift detector (check-repo-site-sync.sh)
-          # can spot a stale site. Under gh-actions the site repo IS the source of
-          # truth for the deployed payload, so ${GITHUB_SHA} (this repo's commit)
-          # is the correct stamp — not a cross-repo source SHA. Written into the
-          # checked-out tree BEFORE the atomic install so it ships in the payload.
-          # File is intentionally NOT committed (gitignored in the site repo); it
-          # is regenerated on every deploy. `$config['build_sha']` mirrors the
-          # deploy.sh contract exactly so the footer template needs no change.
-          #
-          # Path-traversal guard (Security S5): publish_dir is a fixed caller value,
-          # but reject any `..` segment / absolute path defensively before it is used
-          # both here and in the rsync source below. On a build site the stamp is
-          # written INTO ${PUBLISH_DIR} so it ships in the compiled payload rsync'd
-          # to the webroot (for a static/PHP site PUBLISH_DIR is '.' = repo root, the
-          # original behaviour). The file is inert on a SPA (no PHP engine) but its
-          # presence + content lets the drift detector read the deployed HEAD SHA.
-          case "${PUBLISH_DIR}" in
-            /*|*..*) echo "::error::publish_dir '${PUBLISH_DIR}' is absolute or contains '..' — refusing (Security S5)"; exit 1 ;;
-          esac
-          if [ ! -d "./${PUBLISH_DIR}" ]; then
-            echo "::error::publish_dir './${PUBLISH_DIR}' does not exist after build — check the build command / outputPath"; exit 1
-          fi
-          bash .shared-workflows/scripts/write-build-info.sh "./${PUBLISH_DIR}" "${GITHUB_SHA::8}"
+          # A cross-repository build can identify its public source without
+          # exposing the caller commit. The freshness gate still uses the caller SHA.
+          sha="${PUBLIC_SOURCE_SHA:-$GITHUB_SHA}"
+          bash .shared-workflows/scripts/write-build-info.sh "${PUBLISH_DIR}" "$sha"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Validate Cloudflare purge inputs
+        if: steps.freshness.outputs.current == 'true'
+        id: cloudflare
+        env:
+          DOMAIN: ${{ inputs.domain }}
+          CLOUDFLARE_PURGE_MODE: ${{ inputs.cloudflare_purge }}
+          CLOUDFLARE_ZONE: ${{ inputs.cloudflare_zone }}
+          CF_API_TOKEN: ${{ inputs.cloudflare_zone != 'none' && inputs.cloudflare_purge != 'off' && secrets.CF_API_TOKEN || '' }}
+        run: |
+          set +x
+          set +a
+          unset cf_token opsbot_key cf_token_json
+          cf_token="${CF_API_TOKEN:-}"
+          unset CF_API_TOKEN OPSBOT_KEY
+          set -euo pipefail
+          cf_token_json="$(printf '%s' "$cf_token" | jq -Rs .)"
+          bash .shared-workflows/scripts/cloudflare-cache.sh lookup <<< "$cf_token_json"
 
       - name: Atomic install (temp-dir + double mv)
+        if: steps.freshness.outputs.current == 'true'
+        id: install
         env:
           WEBROOT: ${{ inputs.webroot }}
           PUBLISH_DIR: ${{ inputs.publish_dir }}
+          CALLER_MAIN_TOKEN_JSON: ${{ toJSON(github.token) }}
         run: |
+          set +x
+          set +a
+          unset caller_main_token_json
+          caller_main_token_json="${CALLER_MAIN_TOKEN_JSON:-}"
+          unset CALLER_MAIN_TOKEN_JSON
           set -euo pipefail
           # WEBROOT is a fixed value resolved from the deploy.sh resolve_webroot
           # table by the caller — not free user input (Security Mandate S5).
+          if ! [[ "$WEBROOT" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$WEBROOT" == . || "$WEBROOT" == .. ]]; then
+            echo "::error::webroot must be a safe directory basename." >&2
+            exit 1
+          fi
           dst="/var/www/${WEBROOT}"
-          sha="${GITHUB_SHA::8}"
           # Re-assert the publish_dir traversal guard here (defence in depth — this
           # step runs even if the build-stamp step is ever reordered/removed). rsync
           # the CONTENTS of ${PUBLISH_DIR}/ into the webroot: '.' (default) = repo
@@ -182,9 +219,8 @@ jobs:
           # staged tree; `set -e` then stops this step before the live webroot is
           # touched.
           bash .shared-workflows/scripts/sync-publish-tree.sh "./${PUBLISH_DIR}" "${next}"
-          # From here on the staging directory is the verified new site: keep it if
-          # a later rename fails.
-          trap - EXIT
+          source .shared-workflows/scripts/webroot-generation.sh
+          open_webroot_generation_state "$dst"
           # Preserve server-side runtime secrets that live IN the webroot but are
           # NOT in the repo (they are gitignored — e.g. a production .env carrying
           # DB credentials). The repo payload has no .env, so a plain replace would
@@ -199,27 +235,55 @@ jobs:
               cp -a "${envf}" "${next}/" 2>/dev/null || true
             done
           fi
-          if [ -d "${dst}" ]; then
-            # Retire the previous webroot by RENAME, never rm -rf, so a stale
-            # ${dst}.old owned by a different uid (legacy deploy.sh ran under root;
-            # the runner is ci-runner without sudo) cannot block the deploy with
-            # "rm: Permission denied" on files the runner does not own. mv only
-            # needs write on the parent dir (/var/www, ACL-granted to ci-runner) —
-            # not ownership of the tree's contents. The stamped ${sha} makes the
-            # retired name unique so concurrent-safe and idempotent on re-run.
-            # A separate janitor (cron, www-data) reaps ${dst}.old.* — the deploy
-            # path never deletes foreign-owned trees. On rollback the health-check
-            # step restores from the most recent ${dst}.old.* (see below).
-            rm -rf "${dst}.old.${sha}" 2>/dev/null || true
-            mv "${dst}" "${dst}.old.${sha}"
+          # Recheck after staging and before the first move of the live webroot.
+          current="$(bash .shared-workflows/scripts/check-site-main.sh <<< "$caller_main_token_json")"
+          unset caller_main_token_json
+          if [[ "$current" == false ]]; then
+            exit 0
           fi
-          mv "${next}" "${dst}"
+          [[ "$current" == true ]]
+          allocate_webroot_generation
+          beacon="${next##*.}"
+          mkdir -p -- "$next/.well-known"
+          # The attempt marker carries no credentials or revision information.
+          (umask 022; set -o noclobber
+            printf '%s' "$generation-$beacon" > "$next/.well-known/shared-deploy-$generation-$beacon.txt"
+          )
+          # Retain this staging directory if a rename fails.
+          trap - EXIT
+          predecessor=
+          if [ -d "${dst}" ]; then
+            # The sequence denotes retirement, not the age of the archived files.
+            predecessor="${dst}.old.g${generation}"
+            if [ -e "$predecessor" ] || [ -L "$predecessor" ]; then
+              echo "::error::Previous generation archive path already exists." >&2
+              exit 1
+            fi
+            mv -T -- "${dst}" "$predecessor"
+          fi
+          if ! mv -T -- "${next}" "${dst}"; then
+            if [ -n "$predecessor" ]; then
+              mv -T -- "$predecessor" "${dst}"
+            fi
+            exit 1
+          fi
+          {
+            printf 'predecessor=%s\n' "$predecessor"
+            printf 'generation=%s\n' "$generation"
+            printf 'installed=true\n'
+            printf 'beacon=%s\n' "$beacon"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Health check with rollback
+        if: steps.install.outputs.installed == 'true'
         env:
           DOMAIN: ${{ inputs.domain }}
           WEBROOT: ${{ inputs.webroot }}
           SCHEME: ${{ inputs.health_scheme }}
+          PREDECESSOR: ${{ steps.install.outputs.predecessor }}
+          RELEASE_SHA: ${{ steps.stamp.outputs.sha }}
+          GENERATION: ${{ steps.install.outputs.generation }}
+          BEACON: ${{ steps.install.outputs.beacon }}
         run: |
           set -euo pipefail
           dst="/var/www/${WEBROOT}"
@@ -235,121 +299,96 @@ jobs:
           # not to validate the edge TLS chain — Cloudflare owns edge TLS. Without
           # -k, an http:// start that 301-redirects to https:// fails cert
           # verification on loopback (curl 60) even though the site is healthy.
-          code="$(curl -fsSLk -o /dev/null -w '%{http_code}' \
+          if ! code="$(curl --disable -fsSLk -o /dev/null -w '%{http_code}' \
             --resolve "${DOMAIN}:80:127.0.0.1" \
             --resolve "${DOMAIN}:443:127.0.0.1" \
-            "${SCHEME}://${DOMAIN}/" || echo 000)"
-          # Accept any final 2xx (200/204/etc). A 3xx here means -L stopped on a
-          # redirect it could not follow (e.g. off-host Location) — treat as
-          # unhealthy and roll back.
-          if [ "${code}" -lt 200 ] || [ "${code}" -ge 300 ]; then
-            echo "::error::health check returned ${code} for ${DOMAIN} — rolling back"
-            # Restore from the most recent retired webroot. The install step now
-            # retires by rename to ${dst}.old.<sha> (never rm -rf), so pick the
-            # newest by mtime. Move the just-installed (broken) tree aside by
-            # rename too — never rm -rf it, in case it is foreign-owned; a janitor
-            # reaps ${dst}.broken.* / ${dst}.old.* later. If no retired webroot
-            # exists (first-ever deploy), there is nothing to roll back to; leave
-            # the deploy in place and fail the run so the operator is alerted.
-            # Newest retired webroot by mtime; find+sort handles any filename and
-            # satisfies shellcheck SC2012. The suffix is a hex sha, so this is
-            # a controlled glob, but find keeps it robust.
-            prev="$(find /var/www -maxdepth 1 -type d -name "$(basename "${dst}").old.*" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- || true)"
-            if [ -n "${prev}" ] && [ -d "${prev}" ]; then
-              if [ -d "${dst}" ]; then
-                mv "${dst}" "${dst}.broken.$(date +%s 2>/dev/null || echo x)" 2>/dev/null || true
-              fi
-              mv "${prev}" "${dst}"
-            fi
+            "${SCHEME}://${DOMAIN}/")" || ! [[ "$code" =~ ^2[0-9]{2}$ ]] ||
+            ! bash .shared-workflows/scripts/verify-site-origin-sha.sh "$DOMAIN" "$SCHEME" "$RELEASE_SHA"; then
+            echo "::error::origin health or revision check failed for ${DOMAIN} — rolling back"
+            # Restore the predecessor from this install, never a guess by mtime.
+            source .shared-workflows/scripts/webroot-generation.sh
+            open_webroot_generation_state "$dst"
+            rollback_webroot_generation "$dst" "$PREDECESSOR" "$GENERATION" "shared-deploy-$GENERATION-$BEACON.txt"
             exit 1
           fi
           echo "health check OK (${code}) for ${DOMAIN}"
 
-      - name: Prune old webroot generations
-        env:
-          WEBROOT: ${{ inputs.webroot }}
-        run: bash .shared-workflows/scripts/prune-webroot-generations.sh "$WEBROOT"
-
-      - name: Cloudflare cache purge (opt-in)
+      - name: Cloudflare cache purge according to configured mode
+        id: purge
+        if: steps.install.outputs.installed == 'true' && (steps.cloudflare.outputs.zone != '' || inputs.cloudflare_purge == 'required')
         env:
           DOMAIN: ${{ inputs.domain }}
+          CLOUDFLARE_ZONE_ID: ${{ steps.cloudflare.outputs.zone }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CLOUDFLARE_PURGE_MODE: ${{ inputs.cloudflare_purge }}
         run: |
+          set +x
+          set +a
+          unset cf_token opsbot_key cf_token_json
+          cf_token="${CF_API_TOKEN:-}"
+          unset CF_API_TOKEN OPSBOT_KEY
           set -euo pipefail
-          # Parity with Projects/Websites/deploy.sh Cloudflare purge: after the
-          # origin is updated, Cloudflare keeps serving cached HTML until the edge
-          # cache expires. Purge the deployed domain's zone so direct links reflect
-          # the deploy immediately.
-          # Mode (input cloudflare_purge / CLOUDFLARE_PURGE_MODE):
-          #   required (default) — missing CF_API_TOKEN fails the job (issue #9:
-          #     callers that omit secrets: forwarding used to "succeed" while never
-          #     purging). Rotate a live Zone.Zone:Read + Cache Purge token separately.
-          #   optional — legacy fail-soft skip when the secret is unset.
-          #   off — skip purge entirely.
-          # Non-CF domains (empty zone list) still skip with a note in required/optional.
-          # Runs only after a green health check (this step is unreached on rollback).
-          mode="${CLOUDFLARE_PURGE_MODE:-required}"
-          case "${mode}" in
-            required|optional|off) ;;
-            *)
-              echo "::error::cloudflare_purge must be required|optional|off (got '${mode}')." >&2
-              exit 1
-              ;;
-          esac
-          if [ "${mode}" = "off" ]; then
-            echo "NOTE: cloudflare_purge=off — skipping Cloudflare cache purge."
-            exit 0
-          fi
-          if [ -z "${CF_API_TOKEN:-}" ]; then
-            if [ "${mode}" = "required" ]; then
-              echo "::error::CF_API_TOKEN is not set but cloudflare_purge=required. Forward secrets.CF_API_TOKEN from the caller (or use secrets: inherit). Do not hide a missing purge behind a green deploy." >&2
-              exit 1
-            fi
-            echo "NOTE: CF_API_TOKEN secret not set — skipping Cloudflare cache purge (edge self-expires)."
-            exit 0
-          fi
-          zones_resp="$(curl -fsS --max-time 20 \
-            "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}" \
-            -H "Authorization: Bearer ${CF_API_TOKEN}")"
-          if ! printf '%s' "${zones_resp}" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
-            echo "::error::Cloudflare zone lookup did not report success." >&2
-            exit 1
-          fi
-          zone="$(printf '%s' "${zones_resp}" \
-            | tr -d '\r\n' \
-            | grep -Eo '"id"[[:space:]]*:[[:space:]]*"[0-9a-f]{32}"' \
-            | head -1 | grep -Eo '[0-9a-f]{32}' || true)"
-          if [ -z "${zone}" ]; then
-            echo "NOTE: ${DOMAIN} is not a Cloudflare zone — skipping purge."
-            exit 0
-          fi
-          echo "Purging Cloudflare cache for ${DOMAIN} (zone ${zone}) ..."
-          resp="$(curl -fsS --max-time 30 -X POST \
-            "https://api.cloudflare.com/client/v4/zones/${zone}/purge_cache" \
-            -H "Authorization: Bearer ${CF_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            --data '{"purge_everything":true}')"
-          if printf '%s' "${resp}" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
-            echo "Cloudflare cache purged (purge_everything)."
-          else
-            echo "::error::Cloudflare cache purge did not report success." >&2
-            exit 1
-          fi
+          cf_token_json="$(printf '%s' "$cf_token" | jq -Rs .)"
+          bash .shared-workflows/scripts/cloudflare-cache.sh purge <<< "$cf_token_json"
+
+      - name: Verify the public deployment generation
+        id: public_verify
+        if: >-
+          success() && steps.install.outputs.installed == 'true' &&
+          (steps.purge.outcome == 'success' ||
+           (inputs.cloudflare_purge != 'required' && steps.cloudflare.outcome == 'success' &&
+            steps.purge.outcome == 'skipped'))
+        env:
+          DOMAIN: ${{ inputs.domain }}
+          WEBROOT: ${{ inputs.webroot }}
+          GENERATION: ${{ steps.install.outputs.generation }}
+          BEACON: ${{ steps.install.outputs.beacon }}
+          PREDECESSOR: ${{ steps.install.outputs.predecessor }}
+          RELEASE_SHA: ${{ steps.stamp.outputs.sha }}
+        run: |
+          bash .shared-workflows/scripts/verify-webroot-generation.sh \
+            "$DOMAIN" "$WEBROOT" "$GENERATION" "$BEACON" "$PREDECESSOR" "$RELEASE_SHA"
+
+      - name: Prune old webroot generations after public verification
+        if: steps.public_verify.outcome == 'success'
+        env:
+          WEBROOT: ${{ inputs.webroot }}
+          PRESERVE_GENERATION: ${{ steps.install.outputs.predecessor }}
+        run: bash .shared-workflows/scripts/prune-webroot-generations.sh "$WEBROOT"
 
       - name: Notify Ops Bot on failure
         if: failure()
         env:
           OPSBOT_URL: ${{ secrets.OPSBOT_URL }}
           OPSBOT_KEY: ${{ secrets.OPSBOT_KEY }}
+          DOMAIN: ${{ inputs.domain }}
         run: |
+          set +x
+          set +a
+          unset cf_token opsbot_key opsbot_url
+          opsbot_key="${OPSBOT_KEY:-}"
+          opsbot_url="${OPSBOT_URL:-}"
+          unset CF_API_TOKEN OPSBOT_KEY OPSBOT_URL
           set -euo pipefail
-          if [ -z "${OPSBOT_URL:-}" ] || [ -z "${OPSBOT_KEY:-}" ]; then
+          if [[ -n "$opsbot_key" && ! "$opsbot_key" =~ ^[A-Za-z0-9._~+/-]+=*$ ]]; then
+            echo "Ops Bot notification skipped because the key could not be read (non-fatal)"
+            exit 0
+          fi
+          if [[ -z "$opsbot_url" || -z "$opsbot_key" ]]; then
             echo "Ops Bot secrets not set on this runner — skipping notification"
             exit 0
           fi
-          curl -fsS -X POST "${OPSBOT_URL}" \
-            -H "Authorization: Bearer ${OPSBOT_KEY}" \
+          # Reject characters that could escape the quoted curl config value.
+          case "$opsbot_url" in
+            *[[:cntrl:]]*|*\"*|*\\*)
+              echo "Ops Bot notification skipped because the URL could not be read (non-fatal)"
+              exit 0 ;;
+          esac
+          if ! code="$(curl --disable --config - -fs --max-redirs 0 --max-time 20 -X POST \
             -H 'Content-Type: application/json' \
-            -d "{\"category\":\"fatal\",\"agent\":\"deploy-static-site\",\"body\":\"deploy ${{ inputs.domain }} failed (run ${GITHUB_RUN_ID})\"}" \
-            || echo "Ops Bot notification failed (non-fatal)"
+            --data "$(jq -cn --arg body "deploy $DOMAIN failed (run $GITHUB_RUN_ID)" \
+              '{category:"fatal",agent:"deploy-static-site",body:$body}')" \
+            -o /dev/null -w '%{http_code}' \
+            < <(printf 'header = "Authorization: Bearer %s"\nurl = "%s"\n' "$opsbot_key" "$opsbot_url"))" ||
+            ! [[ "$code" =~ ^2[0-9]{2}$ ]]; then
+            echo "Ops Bot notification failed (non-fatal)"
+          fi
