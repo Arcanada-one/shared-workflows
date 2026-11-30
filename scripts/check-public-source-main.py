@@ -2,7 +2,6 @@
 """Verify the live main ref of a public source without caller credentials."""
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -72,4 +71,4 @@ def main(repository, expected, event):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:], os.environ.get("GITHUB_EVENT_NAME", ""))
+    main(*sys.argv[1:])
