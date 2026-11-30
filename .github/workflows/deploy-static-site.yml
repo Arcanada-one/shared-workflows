@@ -162,12 +162,17 @@ jobs:
           DOMAIN: ${{ inputs.domain }}
           CLOUDFLARE_PURGE_MODE: ${{ inputs.cloudflare_purge }}
           CLOUDFLARE_ZONE: ${{ inputs.cloudflare_zone }}
+          CF_API_TOKEN: ${{ inputs.cloudflare_zone != 'none' && inputs.cloudflare_purge != 'off' && secrets.CF_API_TOKEN || '' }}
         run: |
-          set +ax
+          set +x
+          set +a
+          unset cf_token opsbot_key
+          cf_token="${CF_API_TOKEN:-}"
           unset CF_API_TOKEN OPSBOT_KEY
-          bash .shared-workflows/scripts/cloudflare-cache.sh lookup <<'CLOUDFLARE_TOKEN_JSON'
-          ${{ inputs.cloudflare_zone != 'none' && inputs.cloudflare_purge != 'off' && toJSON(secrets.CF_API_TOKEN) || '""' }}
-          CLOUDFLARE_TOKEN_JSON
+          set -euo pipefail
+          unset cf_token_json
+          cf_token_json="$(printf '%s' "$cf_token" | jq -Rs .)"
+          bash .shared-workflows/scripts/cloudflare-cache.sh lookup <<< "$cf_token_json"
 
       - name: Atomic install (temp-dir + double mv)
         id: install
@@ -293,12 +298,17 @@ jobs:
         env:
           DOMAIN: ${{ inputs.domain }}
           CLOUDFLARE_ZONE_ID: ${{ steps.cloudflare.outputs.zone }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
         run: |
-          set +ax
+          set +x
+          set +a
+          unset cf_token opsbot_key
+          cf_token="${CF_API_TOKEN:-}"
           unset CF_API_TOKEN OPSBOT_KEY
-          bash .shared-workflows/scripts/cloudflare-cache.sh purge <<'CLOUDFLARE_TOKEN_JSON'
-          ${{ toJSON(secrets.CF_API_TOKEN) }}
-          CLOUDFLARE_TOKEN_JSON
+          set -euo pipefail
+          unset cf_token_json
+          cf_token_json="$(printf '%s' "$cf_token" | jq -Rs .)"
+          bash .shared-workflows/scripts/cloudflare-cache.sh purge <<< "$cf_token_json"
 
       - name: Verify the public deployment generation
         id: public_verify
@@ -324,15 +334,16 @@ jobs:
         if: failure()
         env:
           OPSBOT_URL: ${{ secrets.OPSBOT_URL }}
+          OPSBOT_KEY: ${{ secrets.OPSBOT_KEY }}
           DOMAIN: ${{ inputs.domain }}
         run: |
-          set +ax
+          set +x
+          set +a
+          unset cf_token opsbot_key
+          opsbot_key="${OPSBOT_KEY:-}"
+          unset OPSBOT_KEY CF_API_TOKEN
           set -euo pipefail
-          unset CF_API_TOKEN OPSBOT_KEY cf_token opsbot_key
-          if ! opsbot_key="$(jq -ser 'select(length == 1) | .[0] | strings | select(test("\\A([A-Za-z0-9._~+/-]+=*)?\\z"))' 2>/dev/null <<'OPSBOT_KEY_JSON'
-          ${{ toJSON(secrets.OPSBOT_KEY) }}
-          OPSBOT_KEY_JSON
-          )"; then
+          if [[ -n "$opsbot_key" && ! "$opsbot_key" =~ ^[A-Za-z0-9._~+/-]+=*$ ]]; then
             echo "Ops Bot notification skipped because the key could not be read (non-fatal)"
             exit 0
           fi

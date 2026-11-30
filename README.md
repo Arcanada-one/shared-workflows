@@ -58,8 +58,10 @@ and skips pruning. An origin health failure restores the predecessor from the
 same install. The public check requires HTTP 200 and the unique attempt
 marker at its HTTPS `.well-known` URL before recording a verified generation.
 A failed public response restores the predecessor. An explicit purge skip does
-not write a verification record or trigger pruning. Both bearer credentials
-reach curl through config on stdin with redirect following disabled.
+not write a verification record or trigger pruning. Each bearer enters through
+step-local environment mapping. The shell clears the inherited binding before
+launching any child process. Curl receives bearer configuration on stdin with
+redirect following disabled.
 
 The post-deploy health check follows redirects (`curl -L`) and accepts any
 final `2xx`: a site whose `/` issues a language/canonical redirect

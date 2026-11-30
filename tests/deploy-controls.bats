@@ -20,31 +20,42 @@ setup() {
 
 extract_curl_step() {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
-  awk -v step="$1" '
+  awk -v step="$1" -v key="$3" '
     index($0, "      - name: " step) == 1 { in_step = 1; next }
     in_step && /^        run: \|$/ { in_run = 1; next }
-    in_step && !in_run && /^[[:space:]]*(CF_API_TOKEN|OPSBOT_KEY):/ { exported_token = 1 }
+    in_step && !in_run && $0 ~ ("^          " key ":") {
+      if ($0 ~ ("secrets\\." key)) bound_token = 1
+    }
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
-    END { if (!in_run || exported_token) exit 1 }
+    END { if (!in_run || !bound_token) exit 1 }
   ' "$workflow" > "$2"
-}
-
-render_curl_step() {
-  CURL_FIXTURE_JSON="$4" awk -v key="$3" '
-    $0 ~ ("toJSON\\(secrets\\." key "\\)") {
-      print ENVIRON["CURL_FIXTURE_JSON"]; substitutions++; next
-    }
-    { print }
-    END { if (substitutions != 1) exit 1 }
-  ' "$1" > "$2"
 }
 
 setup_curl_fixture() {
   CURL_BIN="$BATS_TEST_TMPDIR/bin"
   CURL_LOG="$BATS_TEST_TMPDIR/curl.log"
   CURL_CAPTURE="$BATS_TEST_TMPDIR/curl-entry.log"
+  JQ_CAPTURE="$BATS_TEST_TMPDIR/jq-entry.log"
+  REAL_JQ="$(command -v jq)"
   mkdir -p "$CURL_BIN"
+
+  cat > "$CURL_BIN/jq" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+while IFS= read -r -d '' entry; do
+  case "$entry" in
+    CF_API_TOKEN=*|OPSBOT_KEY=*|cf_token=*|opsbot_key=*|*synthetic-ambient-key*|*synthetic-opsbot-key*|*synthetic-test-token*)
+      echo 'credential inherited by jq' >&2
+      exit 65
+      ;;
+  esac
+done </proc/self/environ
+[[ "$*" != *synthetic-opsbot-key* && "$*" != *synthetic-test-token* ]]
+printf '%s\n' 'jq child environment clean' >> "$JQ_CAPTURE"
+exec "$REAL_JQ" "$@"
+EOF
+  chmod +x "$CURL_BIN/jq"
 
   cat > "$CURL_BIN/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -157,24 +168,19 @@ setup_cloudflare_fixture() {
   CF_WORK="$BATS_TEST_TMPDIR/checkout"
   mkdir -p "$CF_WORK/.shared-workflows/scripts"
   cp "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" "$CF_WORK/.shared-workflows/scripts/"
-  extract_curl_step "Validate Cloudflare purge inputs" "$CF_WORK/lookup.template" || return 1
-  extract_curl_step "Cloudflare cache purge " "$CF_WORK/purge.template" || return 1
+  extract_curl_step "Validate Cloudflare purge inputs" "$CF_WORK/lookup.sh" CF_API_TOKEN || return 1
+  extract_curl_step "Cloudflare cache purge " "$CF_WORK/purge.sh" CF_API_TOKEN || return 1
   setup_curl_fixture
 }
 
 run_cloudflare_step() {
-  local token_json
+  local token="${4-synthetic-test-token}"
   local mode="${2:-required}"
-  if [ "$#" -lt 4 ]; then
-    token_json='"synthetic-test-token"'
-  else
-    token_json="$4"
-  fi
-  render_curl_step "$CF_WORK/lookup.template" "$CF_WORK/lookup.sh" CF_API_TOKEN "$token_json" || return 1
-  render_curl_step "$CF_WORK/purge.template" "$CF_WORK/purge.sh" CF_API_TOKEN "$token_json" || return 1
-  run env -i DOMAIN=example.com CF_API_TOKEN=synthetic-ambient-key OPSBOT_KEY=synthetic-ambient-key \
+  run env -i DOMAIN=example.com CF_API_TOKEN="$token" OPSBOT_KEY=synthetic-ambient-key \
+    cf_token=synthetic-ambient-key opsbot_key=synthetic-ambient-key \
     CLOUDFLARE_PURGE_MODE="$mode" CLOUDFLARE_ZONE="${3:-auto}" \
     CURL_SCENARIO="$1" CURL_LOG="$CURL_LOG" CURL_CAPTURE="$CURL_CAPTURE" PATH="$CURL_BIN:$PATH" \
+    JQ_CAPTURE="$JQ_CAPTURE" REAL_JQ="$REAL_JQ" \
     GITHUB_OUTPUT="$CF_WORK/lookup-output" bash -c '
       set -e
       cd "$1"
@@ -194,21 +200,16 @@ assert_cloudflare_outputs_redacted() {
 }
 
 run_opsbot_step() {
-  local template="$BATS_TEST_TMPDIR/opsbot.template"
   local script="$BATS_TEST_TMPDIR/opsbot.sh"
   setup_curl_fixture
-  extract_curl_step "Notify Ops Bot on failure" "$template" || return 1
-  render_curl_step "$template" "$script" OPSBOT_KEY "$2" || return 1
+  extract_curl_step "Notify Ops Bot on failure" "$script" OPSBOT_KEY || return 1
   run env -i \
-    DOMAIN=example.com \
-    GITHUB_RUN_ID=12345 \
-    CF_API_TOKEN=synthetic-ambient-key \
-    OPSBOT_KEY=synthetic-ambient-key \
-    OPSBOT_URL=https://example.com/events \
-    CURL_SCENARIO="$1" \
-    CURL_LOG="$CURL_LOG" \
-    CURL_CAPTURE="$CURL_CAPTURE" \
-    PATH="$CURL_BIN:$PATH" \
+    DOMAIN=example.com GITHUB_RUN_ID=12345 \
+    CF_API_TOKEN=synthetic-ambient-key OPSBOT_KEY="$2" \
+    cf_token=synthetic-ambient-key opsbot_key=synthetic-ambient-key \
+    OPSBOT_URL=https://example.com/events CURL_SCENARIO="$1" \
+    CURL_LOG="$CURL_LOG" CURL_CAPTURE="$CURL_CAPTURE" PATH="$CURL_BIN:$PATH" \
+    JQ_CAPTURE="$JQ_CAPTURE" REAL_JQ="$REAL_JQ" \
     bash -a "$script"
 }
 
@@ -363,7 +364,7 @@ assert_curl_entry_redacted() {
 
 @test "Cloudflare required with explicit none fails before any request" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone required none '""'
+  run_cloudflare_step empty-zone required none ''
   [ "$status" -eq 1 ] \
     && [[ "$output" == *"incompatible with cloudflare_purge=required"* ]] \
     && [ ! -e "$CURL_LOG" ]
@@ -371,7 +372,7 @@ assert_curl_entry_redacted() {
 
 @test "Cloudflare optional with explicit none skips without a request" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone optional none '""'
+  run_cloudflare_step empty-zone optional none ''
   [ "$status" -eq 0 ] \
     && [[ "$output" == *"skipped by configuration"* ]] \
     && [ ! -e "$CURL_LOG" ]
@@ -397,7 +398,7 @@ assert_curl_entry_redacted() {
 
 @test "Cloudflare rejects an invalid token before making a request" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone required auto '"synthetic-test-token\ninvalid"'
+  run_cloudflare_step empty-zone required auto $'synthetic-test-token\ninvalid'
   [ "$status" -ne 0 ] \
     && [[ "$output" == *"CF_API_TOKEN has an invalid format"* ]] \
     && [[ "$output" != *"synthetic-test-token"* ]] \
@@ -449,12 +450,13 @@ assert_curl_entry_redacted() {
     && [ "$status" -eq 0 ] \
     && [[ "$output" == *"Cloudflare cache purged (purge_everything)."* ]] \
     && [ "$(wc -l < "$CURL_LOG")" -eq 2 ] \
-    && assert_curl_entry_redacted 2
+    && assert_curl_entry_redacted 2 \
+    && [ "$(grep -cFx 'jq child environment clean' "$JQ_CAPTURE")" -eq 6 ]
 }
 
 @test "Cloudflare required mode fails closed when CF_API_TOKEN is unset (issue #9)" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone required auto '""'
+  run_cloudflare_step empty-zone required auto ''
   [ "$status" -ne 0 ] \
     && [[ "$output" == *"CF_API_TOKEN"* ]] \
     && [[ "$output" == *"required"* ]] \
@@ -463,40 +465,71 @@ assert_curl_entry_redacted() {
 
 @test "Cloudflare optional mode still skips when CF_API_TOKEN is unset" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone optional auto '""'
+  run_cloudflare_step empty-zone optional auto ''
   [ "$status" -eq 0 ] \
     && [[ "$output" == *"skipping optional Cloudflare cache purge"* ]] \
     && [ ! -e "$CURL_LOG" ]
 }
 
 @test "Ops Bot sends its key only by curl config stdin" {
-  run_opsbot_step opsbot-success '"synthetic-opsbot-key"'
+  run_opsbot_step opsbot-success 'synthetic-opsbot-key'
   [ "$status" -eq 0 ] \
     && [ "$(cat "$CURL_LOG")" = notify ] \
     && [ -z "$output" ] \
-    && assert_curl_entry_redacted 1
+    && assert_curl_entry_redacted 1 \
+    && [ "$(grep -cFx 'jq child environment clean' "$JQ_CAPTURE")" -eq 1 ]
 }
 
 @test "Ops Bot calls curl zero times without a key" {
-  run_opsbot_step opsbot-success '""'
+  run_opsbot_step opsbot-success ''
   [ "$status" -eq 0 ] \
     && [[ "$output" == *"skipping notification"* ]] \
     && [ ! -e "$CURL_CAPTURE" ]
 }
 
 @test "Ops Bot request failure remains non-fatal" {
-  run_opsbot_step opsbot-error '"synthetic-opsbot-key"'
+  run_opsbot_step opsbot-error 'synthetic-opsbot-key'
   [ "$status" -eq 0 ] \
     && [[ "$output" == *"notification failed (non-fatal)"* ]] \
     && assert_curl_entry_redacted 1
 }
 
 @test "Ops Bot refuses an authenticated redirect without a second request" {
-  run_opsbot_step opsbot-redirect '"synthetic-opsbot-key"'
+  run_opsbot_step opsbot-redirect 'synthetic-opsbot-key'
   [ "$status" -eq 0 ] \
     && [[ "$output" == *"notification failed (non-fatal)"* ]] \
     && [ "$(cat "$CURL_LOG")" = notify ] \
     && assert_curl_entry_redacted 1
+}
+
+@test "workflow and action run bodies contain no credential expressions" {
+  repo="$BATS_TEST_DIRNAME/.."
+  scan="$BATS_TEST_DIRNAME/fixtures/credential-run-expressions.awk"
+  shopt -s nullglob
+  run awk -f "$scan" "$repo"/.github/workflows/*.{yml,yaml} "$repo"/.github/actions/*/action.{yml,yaml}
+  [ "$status" -eq 0 ]
+}
+
+@test "credential expression scan rejects inline and multiline run bodies" {
+  scan="$BATS_TEST_DIRNAME/fixtures/credential-run-expressions.awk"
+  fixture="$BATS_TEST_TMPDIR/credential-expressions.yml"
+  cat > "$fixture" <<'YAML'
+steps:
+  - env:
+      CAP: ${{ secrets.SYNTHETIC }}
+    run: printf '%s' "$CAP"
+  - run: echo '${{ github.token }}'
+  - run: >
+      printf '%s' '${{
+        env["OPSBOT_KEY"] }}'
+  - run: |
+      echo '${{ steps.auth.outputs.registry_token }}'
+  - run: |
+      echo '${{ toJSON(secrets.CF_API_TOKEN) }}'
+YAML
+  run awk -f "$scan" "$fixture"
+  [ "$status" -eq 1 ] &&
+    [ "$(printf '%s\n' "$output" | grep -c 'credential expression inside run')" -eq 4 ]
 }
 
 @test "Cloudflare refuses a redirect status at either API boundary" {
