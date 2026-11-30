@@ -58,7 +58,7 @@ immediately. Input `cloudflare_purge` (default `required`):
 Input `cloudflare_zone` defaults to `auto`, which resolves the deployed domain's
 zone before the webroot moves. Set `cloudflare_zone: none` only for a non-Cloudflare
 domain with `optional` or `off` mode. Pairing `none` with `required` fails before
-installation. An allowed skip logs the decision without making a request.
+installation. An allowed skip logs the decision without requesting a purge.
 Grant the token `Zone.Zone:Read` and `Cache Purge:Purge` for the target zone.
 HTTP errors, ambiguous zone results and unsuccessful API responses fail the
 workflow. A failed purge leaves a healthy origin and its predecessor in place
@@ -69,9 +69,9 @@ the public HTTPS `SOURCE_COMMIT` URL. The workflow logs the observed SHA and
 records the verified generation before pruning. A failed public readback
 restores the predecessor. If this is the first install, a failed origin or
 public check moves that generation out of the webroot and restores its prior
-absence. An explicit purge skip does
-not write a verification record or trigger pruning. Both bearer credentials
-reach curl through config on stdin with redirect following disabled.
+absence. An allowed purge skip still requires a public revision check before
+pruning. Both bearer credentials reach curl through config on stdin with
+redirect following disabled.
 
 The post-deploy health check follows redirects (`curl -L`) and accepts any
 final `2xx`: a site whose `/` issues a language/canonical redirect

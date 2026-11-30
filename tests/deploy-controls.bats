@@ -323,7 +323,13 @@ assert_curl_entry_redacted() {
     && [ "$purge_line" -lt "$public_line" ] \
     && [ "$public_line" -lt "$prune_line" ] \
     && [ "$prune_line" -lt "$notify_line" ] \
-    && grep -qF "if: steps.install.outputs.installed == 'true' && steps.purge.outcome == 'success'" "$workflow" \
+    && [ "$(sed -n '/id: public_verify/,/^        env:/p' "$workflow")" = "        id: public_verify
+        if: >-
+          success() && steps.install.outputs.installed == 'true' &&
+          (steps.purge.outcome == 'success' ||
+           (inputs.cloudflare_purge != 'required' && steps.cloudflare.outcome == 'success' &&
+            steps.purge.outcome == 'skipped'))
+        env:" ] \
     && grep -qF "if: steps.public_verify.outcome == 'success'" "$workflow" \
     && grep -qF 'if: failure()' "$workflow"
 }

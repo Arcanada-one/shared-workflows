@@ -42,7 +42,7 @@ if ! revision_file="$(mktemp)" ||
 fi
 
 # An empty directory is an atomic verification record. Never mark before the
-# successful public readback. The workflow invokes this only after a real purge.
+# successful public readback after a successful purge or a configured skip.
 if [[ ! -d "$entry/verified" ]]; then
   mkdir -- "$entry/verified"
 fi

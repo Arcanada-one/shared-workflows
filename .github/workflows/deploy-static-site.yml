@@ -332,7 +332,11 @@ jobs:
 
       - name: Verify the public deployment generation
         id: public_verify
-        if: steps.install.outputs.installed == 'true' && steps.purge.outcome == 'success'
+        if: >-
+          success() && steps.install.outputs.installed == 'true' &&
+          (steps.purge.outcome == 'success' ||
+           (inputs.cloudflare_purge != 'required' && steps.cloudflare.outcome == 'success' &&
+            steps.purge.outcome == 'skipped'))
         env:
           DOMAIN: ${{ inputs.domain }}
           WEBROOT: ${{ inputs.webroot }}
