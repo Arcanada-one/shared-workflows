@@ -67,7 +67,9 @@ same install. The public check requires HTTP 200 and the unique attempt
 marker at its HTTPS `.well-known` URL, plus HTTP 200 and the exact full SHA at
 the public HTTPS `SOURCE_COMMIT` URL. The workflow logs the observed SHA and
 records the verified generation before pruning. A failed public readback
-restores the predecessor when one exists. An explicit purge skip does
+restores the predecessor. If this is the first install, a failed origin or
+public check moves that generation out of the webroot and restores its prior
+absence. An explicit purge skip does
 not write a verification record or trigger pruning. Both bearer credentials
 reach curl through config on stdin with redirect following disabled.
 

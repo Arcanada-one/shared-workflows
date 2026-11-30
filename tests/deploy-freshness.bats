@@ -11,7 +11,7 @@ setup() {
   export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
   mkdir "$BATS_TEST_TMPDIR/bin"
   cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
-#!/usr/bin/env bash
+#!/bin/bash
 set -eu
 [[ "$1" == --disable ]]
 [[ "$*" != *synthetic_fixture_token* ]]
@@ -57,6 +57,36 @@ check_freshness() {
 
 valid_reply() {
   printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}' "$1"
+}
+
+@test "early caller main step gives the credential to the child only on stdin" {
+  work="$BATS_TEST_TMPDIR/checkout"
+  mkdir -p "$work/.shared-workflows/scripts"
+  cp "$scripts/check-site-main.sh" "$work/.shared-workflows/scripts/"
+  awk '
+    /^      - name: Check caller main before deployment authorization/ { in_step = 1; next }
+    in_step && /^        run: \|$/ { in_run = 1; next }
+    in_run && /^      - name:/ { exit }
+    in_run { sub(/^          /, ""); print }
+  ' "$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml" > "$work/step.sh"
+  cat > "$BATS_TEST_TMPDIR/bin/bash" <<'STUB'
+#!/bin/bash
+set -eu
+[[ ! -v CALLER_MAIN_TOKEN_JSON && ! -v caller_main_token_json ]]
+[[ "$*" != *synthetic_fixture_token* ]]
+IFS= read -r credential
+[[ "$credential" == '"synthetic_fixture_token"' ]]
+exec /bin/bash "$@" <<< "$credential"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/bash"
+  cd "$work"
+  export REPLY_BODY="$(valid_reply "$GITHUB_SHA")"
+  export GITHUB_OUTPUT="$work/output"
+  run env CALLER_MAIN_TOKEN_JSON='"synthetic_fixture_token"' caller_main_token_json=synthetic_ambient /bin/bash -ax step.sh
+  [ "$status" -eq 0 ]
+  [[ "$output" != *synthetic_fixture_token* && "$output" != *synthetic_ambient* ]]
+  [ "$(cat "$GITHUB_OUTPUT")" = current=true ]
+  [ "$(wc -l < "$TRACE")" -eq 1 ]
 }
 
 @test "caller main equality authorizes push and manual dispatch" {

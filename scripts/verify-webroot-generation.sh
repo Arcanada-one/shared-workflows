@@ -25,7 +25,7 @@ if ! response="$(curl --disable --no-location --proto '=https' --fail --silent -
   --url "https://$domain/.well-known/$marker")" ||
   [[ "${response##*$'\n'}" != 200 || "${response%$'\n'*}" != "$expected" ]]; then
   echo "::error::Public verification did not return this deployment marker." >&2
-  rollback_webroot_generation "$dst" "$predecessor" "$marker"
+  rollback_webroot_generation "$dst" "$predecessor" "$generation" "$marker"
   exit 1
 fi
 
@@ -37,7 +37,7 @@ if ! revision_file="$(mktemp)" ||
     --url "https://$domain/SOURCE_COMMIT")" ||
   [[ "$code" != 200 ]] || ! cmp -s -- "$revision_file" <(printf '%s\n' "$release_sha"); then
   echo "::error::Public SOURCE_COMMIT did not match the expected full source revision." >&2
-  rollback_webroot_generation "$dst" "$predecessor" "$marker"
+  rollback_webroot_generation "$dst" "$predecessor" "$generation" "$marker"
   exit 1
 fi
 

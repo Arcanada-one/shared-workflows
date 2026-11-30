@@ -12,9 +12,26 @@ setup() {
   cp "$BATS_TEST_DIRNAME/../scripts/"{sync-publish-tree,webroot-generation}.sh "$WORK/.shared-workflows/scripts/"
   cp "$BATS_TEST_DIRNAME/../scripts/verify-site-origin-sha.sh" "$WORK/.shared-workflows/scripts/"
   cat > "$WORK/.shared-workflows/scripts/check-site-main.sh" <<'STUB'
+set -eu
+[[ ! -v CALLER_MAIN_TOKEN_JSON && ! -v caller_main_token_json && "$#" -eq 0 ]]
+IFS= read -r credential
+[[ "$credential" == '"synthetic_install_token"' ]]
 printf '%s\n' "${FRESHNESS_RESULT:-true}"
 exit "${FRESHNESS_EXIT:-0}"
 STUB
+  # Observe a staging child that starts before the late credential consumer.
+  local real_rsync
+  real_rsync="$(command -v rsync)"
+  cat > "$BATS_TEST_TMPDIR/bin/rsync" <<'STUB'
+#!/bin/bash
+set -eu
+[[ ! -v CALLER_MAIN_TOKEN_JSON && ! -v caller_main_token_json ]]
+[[ "$*" != *synthetic_install_token* ]]
+printf 'clean staging child\n' > "$STAGING_CHILD"
+exec "$REAL_RSYNC" "$@"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/rsync"
+  export REAL_RSYNC="$real_rsync" STAGING_CHILD="$BATS_TEST_TMPDIR/staging-child"
   printf old-site > "$WWW/site/index.html"
   printf new-site > "$WORK/index.html"
   chmod 755 "$WORK"
@@ -34,7 +51,8 @@ teardown() {
 install_step() {
   : > "$BATS_TEST_TMPDIR/install-output"
   run env WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
-    bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$STEP"
+    CALLER_MAIN_TOKEN_JSON='"synthetic_install_token"' caller_main_token_json=synthetic_ambient \
+    /bin/bash -c 'cd "$1" && /bin/bash -ax "$2"' _ "$WORK" "$STEP"
 }
 
 @test "a push that becomes stale during staging leaves live and removes its staging tree" {
@@ -43,6 +61,8 @@ install_step() {
   [ "$status" -eq 0 ] &&
     [ "$(cat "$WWW/site/index.html")" = old-site ] &&
     [ ! -s "$BATS_TEST_TMPDIR/install-output" ] &&
+    [ "$(cat "$STAGING_CHILD")" = "clean staging child" ] &&
+    [[ "$output" != *synthetic_install_token* && "$output" != *synthetic_ambient* ]] &&
     [ "$(find "$WWW" -mindepth 1 -maxdepth 1 ! -name .site.deploy-generations | wc -l)" -eq 1 ]
 }
 
@@ -55,7 +75,7 @@ install_step() {
 # after_copy SHELL-LINE: a stand-in rsync that copies for real and then runs the line with $staging set.
 after_copy() {
   local real
-  real="$(command -v rsync)"
+  real="$REAL_RSYNC"
   printf '#!/usr/bin/env bash\n"%s" "$@" || exit $?\nstaging="${@: -1}"\n%s\n' "$real" "$1" > "$BATS_TEST_TMPDIR/bin/rsync"
   chmod +x "$BATS_TEST_TMPDIR/bin/rsync"
 }
@@ -155,18 +175,28 @@ live_site_untouched() {
     [ "$(cat "$second/index.html")" = new-site ]
 }
 
-@test "failed origin health or wrong full revision restores the exact predecessor" {
-  install_step
-  [ "$status" -eq 0 ]
-  read_attempt
-  mkdir "$WWW/site.old.unrelated"
-  printf unrelated > "$WWW/site.old.unrelated/index.html"
+extract_health_step() {
   awk '
     /^      - name: Health check with rollback/ { in_step = 1; next }
     in_step && /^        run: \|$/ { in_run = 1; next }
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
   ' "$WORKFLOW" | sed "s#\"/var/www/#\"$WWW/#" > "$BATS_TEST_TMPDIR/health.sh"
+}
+
+run_health_step() {
+  run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" \
+    GENERATION="$generation" BEACON="$beacon" RELEASE_SHA="$RELEASE_SHA" ROOT_STATUS="$1" \
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$BATS_TEST_TMPDIR/health.sh"
+}
+
+@test "failed origin health or wrong full revision restores the exact predecessor" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  mkdir "$WWW/site.old.unrelated"
+  printf unrelated > "$WWW/site.old.unrelated/index.html"
+  extract_health_step
   cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$*" != *SOURCE_COMMIT ]]; then
@@ -184,10 +214,7 @@ printf 200
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/curl"
   for root_status in 503 200; do
-    run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" \
-      GENERATION="$generation" BEACON="$beacon" \
-      RELEASE_SHA="$RELEASE_SHA" ROOT_STATUS="$root_status" \
-      PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$BATS_TEST_TMPDIR/health.sh"
+    run_health_step "$root_status"
     [ "$status" -eq 1 ] || return 1
     [ "$(cat "$WWW/site/index.html")" = old-site ] || return 1
     [ "$(cat "$WWW/site.old.unrelated/index.html")" = unrelated ] || return 1
@@ -314,4 +341,49 @@ verify_attempt() {
     [ "$(cat "$WWW/site/index.html")" = old-site ]
     [ "$(cat "$WWW/site.broken.${predecessor##*.}/index.html")" = new-site ]
   done
+}
+
+install_without_predecessor() {
+  rm -- "$WWW/site/index.html"
+  rmdir -- "$WWW/site"
+  install_step
+  [ "$status" -eq 0 ] || return 1
+  read_attempt
+  [ -z "$predecessor" ] && [ -f "$WWW/site/index.html" ]
+}
+
+assert_first_generation_quarantined() {
+  [ "$status" -eq 1 ] &&
+    [ ! -e "$WWW/site" ] &&
+    [ "$(cat "$WWW/site.broken.g$generation/index.html")" = new-site ] &&
+    [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
+}
+
+@test "failed origin health restores absence on a first install" {
+  install_without_predecessor
+  extract_health_step
+  printf '#!/bin/bash\nprintf 503\n' > "$BATS_TEST_TMPDIR/bin/curl"
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+  run_health_step 503
+  assert_first_generation_quarantined
+}
+
+@test "a stale public revision restores absence on a first install" {
+  install_without_predecessor
+  stub_public_readback
+  verify_attempt "$generation-$beacon" 200 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"$'\n'
+  assert_first_generation_quarantined
+}
+
+@test "purge API failure keeps a healthy first installation live" {
+  install_without_predecessor
+  stub_public_readback
+  run env DOMAIN=example.com CLOUDFLARE_ZONE_ID=0123456789abcdef0123456789abcdef \
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" purge \
+    <<<'"synthetic-purge-failure"'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"purge did not report success"* ]]
+  [ "$(cat "$WWW/site/index.html")" = new-site ]
+  [ ! -e "$WWW/site.broken.g$generation" ]
+  [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
 }

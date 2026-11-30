@@ -28,11 +28,17 @@ allocate_webroot_generation() {
 }
 
 rollback_webroot_generation() {
-  local dst="$1" predecessor="$2" marker="$3"
-  [[ -n "$predecessor" ]] || return 0
-  [[ "$predecessor" == "$dst.old.g"* && -d "$predecessor" && ! -L "$predecessor" ]] || return 2
+  local dst="$1" predecessor="$2" generation="$3" marker="$4"
+  [[ "$generation" =~ ^[0-9]{16}$ && "$marker" =~ ^shared-deploy-$generation-[A-Za-z0-9]{8}\.txt$ ]] || return 2
   # Only undo the still-live attempt that failed verification.
   [[ -f "$dst/.well-known/$marker" && ! -L "$dst/.well-known/$marker" ]] || return 2
-  mv -T -- "$dst" "$dst.broken.${predecessor##*.}"
-  mv -T -- "$predecessor" "$dst"
+  if [[ -n "$predecessor" ]]; then
+    [[ "$predecessor" == "$dst.old.g$generation" && -d "$predecessor" && ! -L "$predecessor" ]] || return 2
+  fi
+  local failed="$dst.broken.g$generation"
+  [[ ! -e "$failed" && ! -L "$failed" ]] || return 2
+  mv -T -- "$dst" "$failed" || return
+  if [[ -n "$predecessor" ]]; then
+    mv -T -- "$predecessor" "$dst"
+  fi
 }
