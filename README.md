@@ -17,8 +17,9 @@ Push-to-main deploy for static / PHP sites onto the `arcana-www` self-hosted
 runner. Atomic install via temp-dir + double `mv` (opcache-safe — no fpm reload
 needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 
-Pipeline: checkout → disk preflight → optional build → footer build stamp →
-validate Cloudflare purge inputs → atomic install → origin health check →
+Pipeline: checkout → live caller main check → disk preflight → optional build →
+source stamps → validate Cloudflare purge inputs → stage → recheck caller main →
+atomic install → origin health and exact revision checks →
 Cloudflare cache purge → prune eligible archives. A failed step triggers the
 Ops Bot notification.
 
@@ -29,12 +30,20 @@ depth while preserving legitimate `dist`/`build` content. After a successful pur
 explicit skip, it keeps the two newest rollback generations and protects the
 exact predecessor of the current deployment.
 
-**Footer build-stamp.** Before the atomic install the workflow writes
-`build-info.php` (`$config['build_sha'] = '<short-sha>'`) from this site repo's
-`github.sha`. This is parity with `Projects/Websites/deploy.sh` — the footer keeps
-rendering the deployed SHA and the ecosystem drift detector still works after a
-site moves off `deploy.sh` to gh-actions. The file is regenerated every deploy;
-keep it gitignored in the site repo.
+**Forward-only deployment.** The shared workflow checks the caller's live main
+tip before deployment preparation and again just before the live webroot moves.
+A superseded push skips. A stale manual dispatch, a non-main ref, or an API
+response that cannot prove the live main SHA fails the workflow.
+
+**Source stamps.** The workflow exposes the full 40-hex source SHA in
+`SOURCE_COMMIT` and `build-info.php` (`$config['build_sha']`). Same-repository
+builds default to the caller commit. For a cross-repository build, pass the
+verified public revision as `public_source_sha`. Existing matching stamps are
+preserved byte for byte. A caller can supply `SOURCE_COMMIT`, the canonical PHP
+stamp written by `scripts/write-build-info.sh`, or both. Conflicting or
+noncanonical stamps fail before install. Before purging
+the edge, the workflow requires the exact `SOURCE_COMMIT` from the loopback
+origin with HTTP 200. Configure the origin to serve that file directly.
 
 **Cloudflare cache purge.** After a green health check the workflow purges the
 deployed domain's CF zone (`purge_everything`) so direct links reflect the deploy

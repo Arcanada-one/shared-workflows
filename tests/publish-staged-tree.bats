@@ -9,6 +9,11 @@ setup() {
   WORK="$BATS_TEST_TMPDIR/checkout"
   mkdir -p "$WWW/site" "$WORK/.shared-workflows/scripts" "$BATS_TEST_TMPDIR/bin"
   cp "$BATS_TEST_DIRNAME/../scripts/sync-publish-tree.sh" "$WORK/.shared-workflows/scripts/"
+  cp "$BATS_TEST_DIRNAME/../scripts/verify-site-origin-sha.sh" "$WORK/.shared-workflows/scripts/"
+  cat > "$WORK/.shared-workflows/scripts/check-site-main.sh" <<'STUB'
+printf '%s\n' "${FRESHNESS_RESULT:-true}"
+exit "${FRESHNESS_EXIT:-0}"
+STUB
   printf old-site > "$WWW/site/index.html"
   printf new-site > "$WORK/index.html"
   chmod 755 "$WORK"
@@ -28,6 +33,21 @@ teardown() {
 install_step() {
   run env WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
     bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$STEP"
+}
+
+@test "a push that becomes stale during staging leaves live and removes its staging tree" {
+  export FRESHNESS_RESULT=false
+  install_step
+  [ "$status" -eq 0 ] &&
+    [ "$(cat "$WWW/site/index.html")" = old-site ] &&
+    [ ! -e "$BATS_TEST_TMPDIR/install-output" ] &&
+    [ "$(find "$WWW" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1 ]
+}
+
+@test "failed freshness check during staging leaves the live tree untouched" {
+  export FRESHNESS_EXIT=1
+  install_step
+  live_site_untouched && [ ! -e "$BATS_TEST_TMPDIR/install-output" ]
 }
 
 # after_copy SHELL-LINE: a stand-in rsync that copies for real and then runs the line with $staging set.
@@ -134,25 +154,46 @@ live_site_untouched() {
     [ "$(cat "$second/index.html")" = new-site ]
 }
 
-@test "failed origin health restores precisely the archive from this install" {
+@test "failed origin health or wrong full revision restores the exact predecessor" {
   install_step
   [ "$status" -eq 0 ]
   IFS= read -r predecessor < "$BATS_TEST_TMPDIR/install-output"
   predecessor="${predecessor#predecessor=}"
   mkdir "$WWW/site.old.unrelated"
   printf unrelated > "$WWW/site.old.unrelated/index.html"
-  printf '#!/bin/sh\nprintf 503\nexit 22\n' > "$BATS_TEST_TMPDIR/bin/curl"
-  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
   awk '
     /^      - name: Health check with rollback/ { in_step = 1; next }
     in_step && /^        run: \|$/ { in_run = 1; next }
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
   ' "$WORKFLOW" | sed "s#\"/var/www/#\"$WWW/#" > "$BATS_TEST_TMPDIR/health.sh"
-  run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" \
-    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_TMPDIR/health.sh"
-  [ "$status" -eq 1 ] &&
-    [ "$(cat "$WWW/site/index.html")" = old-site ] &&
-    [ "$(cat "$WWW/site.old.unrelated/index.html")" = unrelated ] &&
-    [ "$(cat "$WWW/site.broken.${predecessor##*.}/index.html")" = new-site ]
+  cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+if [[ "$*" != *SOURCE_COMMIT ]]; then
+  printf '%s' "$ROOT_STATUS"
+  exit 0
+fi
+while (($#)); do
+  if [[ "$1" == -o ]]; then
+    printf '%040d\n' 0 > "$2"
+    break
+  fi
+  shift
+done
+printf 200
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+  for root_status in 503 200; do
+    run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" \
+      RELEASE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ROOT_STATUS="$root_status" \
+      PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$BATS_TEST_TMPDIR/health.sh"
+    [ "$status" -eq 1 ] || return 1
+    [ "$(cat "$WWW/site/index.html")" = old-site ] || return 1
+    [ "$(cat "$WWW/site.old.unrelated/index.html")" = unrelated ] || return 1
+    [ "$(cat "$WWW/site.broken.${predecessor##*.}/index.html")" = new-site ] || return 1
+    if [[ "$root_status" == 503 ]]; then
+      mv "$WWW/site" "$predecessor"
+      mv "$WWW/site.broken.${predecessor##*.}" "$WWW/site"
+    fi
+  done
 }

@@ -281,6 +281,7 @@ assert_curl_entry_redacted() {
 @test "workflow checks the purge inputs before install and prunes after health and purge" {
   workflow="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
   disk_line="$(grep -n 'Check disk capacity before build' "$workflow" | cut -d: -f1)"
+  freshness_line="$(grep -n 'Check caller main before deployment authorization' "$workflow" | cut -d: -f1)"
   build_line="$(grep -n 'Optional build step' "$workflow" | cut -d: -f1)"
   health_line="$(grep -n 'Health check with rollback' "$workflow" | cut -d: -f1)"
   prune_line="$(grep -n 'Prune old webroot generations' "$workflow" | cut -d: -f1)"
@@ -291,6 +292,7 @@ assert_curl_entry_redacted() {
   [ -n "$disk_line" ] \
     && [ -n "$prune_line" ] \
     && [ "$disk_line" -lt "$build_line" ] \
+    && [ "$freshness_line" -lt "$disk_line" ] \
     && [ "$preflight_line" -lt "$install_line" ] \
     && [ "$install_line" -lt "$health_line" ] \
     && [ "$health_line" -lt "$purge_line" ] \
@@ -303,12 +305,14 @@ assert_curl_entry_redacted() {
   publish="$BATS_TEST_TMPDIR/publish"
   mkdir -p "$publish"
 
-  run bash -c "cd \"$BATS_TEST_TMPDIR\" && bash \"$BATS_TEST_DIRNAME/../scripts/write-build-info.sh\" publish deadbeef"
+  run bash -c 'cd "$1" && bash "$2" publish deadbeefdeadbeefdeadbeefdeadbeefdeadbeef' \
+    _ "$BATS_TEST_TMPDIR" "$BATS_TEST_DIRNAME/../scripts/write-build-info.sh"
   [ "$status" -eq 0 ]
   [ -f "$publish/build-info.php" ]
   grep -qF "PHP_SAPI !== 'cli'" "$publish/build-info.php"
   grep -qF "http_response_code(404)" "$publish/build-info.php"
   grep -qF "build_sha" "$publish/build-info.php"
+  [ "$(cat "$publish/SOURCE_COMMIT")" = deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ]
 }
 
 @test "janitor workflow restricts execution to the trusted private caller" {
