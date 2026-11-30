@@ -15,7 +15,7 @@ origin_healthy() {
   for ((attempt=0; attempt<4; attempt++)); do
     port=80
     if [[ "$url" == https:* ]]; then port=443; fi
-    response="$(curl --disable --no-location --noproxy '*' --proto '=http,https' --insecure \
+    response="$(curl --disable --no-location --globoff --noproxy '*' --proto '=http,https' --insecure \
       --resolve "$domain:$port:127.0.0.1" --silent --show-error \
       --max-time 10 --output /dev/null --write-out '%{http_code}\n%{redirect_url}' \
       --url "$url")" || return 1

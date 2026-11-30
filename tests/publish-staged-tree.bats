@@ -51,7 +51,9 @@ teardown() {
 install_step() {
   : > "$BATS_TEST_TMPDIR/install-output"
   printf '%s\n' "$RELEASE_SHA" > "$WORK/SOURCE_COMMIT"
-  run env RELEASE_SHA="$RELEASE_SHA" WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+  run env RELEASE_SHA="$RELEASE_SHA" WEBROOT=site PUBLISH_DIR=. GITHUB_SHA="${CALLER_SHA:-0123456789abcdef0123456789abcdef01234567}" \
+    GITHUB_API_URL=https://api.github.com GITHUB_REPOSITORY=example/site GITHUB_REF="${CALLER_REF:-refs/heads/main}" \
+    GITHUB_EVENT_NAME="${CALLER_EVENT:-push}" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
     CALLER_MAIN_TOKEN_JSON='"synthetic_install_token"' caller_main_token_json=synthetic_ambient \
     /bin/bash -c 'cd "$1" && /bin/bash -ax "$2"' _ "$WORK" "$STEP"
 }
@@ -517,4 +519,82 @@ assert_first_generation_quarantined() {
   verify_attempt "$generation-$beacon"
   [ "$status" -eq 1 ]
   [ "$(cat "$WWW/site/index.html")" = old-site ]
+}
+
+
+@test "rollback never accepts a health flag as a recorded source revision" {
+  stub_public_readback
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  record="$WWW/.site.deploy-generations/$generation/source-sha"
+  printf '%s\n' --health > "$record"
+
+  RELEASE_SHA=cccccccccccccccccccccccccccccccccccccccc
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  verify_attempt stale-beacon
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Restored origin did not serve its recorded source revision"* ]]
+  [[ "$output" != *"Restored origin SHA verified"* ]]
+}
+
+@test "actual late freshness guard uses the GitHub response before changing live" {
+  cp "$BATS_TEST_DIRNAME/../scripts/check-site-main.sh" "$WORK/.shared-workflows/scripts/"
+  cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/bin/bash
+set -euo pipefail
+[[ ! -v CALLER_MAIN_TOKEN_JSON && ! -v caller_main_token_json && "$*" != *synthetic_install_token* ]]
+[[ "${*: -1}" == https://api.github.com/repos/example/site/git/ref/heads/main ]]
+IFS= read -r authorization
+[[ "$authorization" == 'header = "Authorization: Bearer synthetic_install_token"' ]]
+while [[ "$1" != -o ]]; do shift; done
+printf '%s' "$LIVE_MAIN_BODY" > "$2"
+printf '200'
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+  export CALLER_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  export LIVE_MAIN_BODY='{"ref":"refs/heads/main","object":{"type":"commit","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}'
+  install_step
+  [ "$status" -eq 0 ]
+  grep -Fx 'installed=true' "$BATS_TEST_TMPDIR/install-output"
+
+  printf newer > "$WORK/index.html"
+  export LIVE_MAIN_BODY='{"ref":"refs/heads/main","object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}'
+  install_step
+  [ "$status" -eq 0 ]
+  [ ! -s "$BATS_TEST_TMPDIR/install-output" ]
+  [ "$(cat "$WWW/site/index.html")" = new-site ]
+  CALLER_EVENT=workflow_dispatch install_step
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Refusing a stale deployment request"* ]]
+  export LIVE_MAIN_BODY='{"ref":'
+  install_step
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"invalid caller main ref"* ]]
+  [ "$(cat "$WWW/site/index.html")" = new-site ]
+}
+
+
+@test "a failed predecessor rename puts the original directory back while rollback stays red" {
+  stub_public_readback
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  export REAL_MV="$(command -v mv)" BLOCKED_PREDECESSOR="$predecessor"
+  cat > "$BATS_TEST_TMPDIR/bin/mv" <<'STUB'
+#!/bin/bash
+[[ "$3" != "$BLOCKED_PREDECESSOR" ]] || exit 42
+exec "$REAL_MV" "$@"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/mv"
+  verify_attempt stale-beacon
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Could not restore the predecessor archive"* ]]
+  [[ "$output" != *"Restored origin SHA verified"* ]]
+  [ "$(cat "$WWW/site/index.html")" = new-site ]
+  [ "$(cat "$predecessor/index.html")" = old-site ]
+  [ ! -e "$WWW/site.broken.g$generation" ]
+  [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
 }

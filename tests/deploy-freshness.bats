@@ -27,8 +27,8 @@ while (($#)); do
   shift
 done
 case "$url" in
-  http://example.com/|https://example.com/en/)
-    [[ "$arguments" == *"--noproxy *"* && "$arguments" == *"--no-location"* ]] || exit 98
+  http://example.com/|https://example.com/en/|https://example.com/en/\[1-3\])
+    [[ "$arguments" == *"--noproxy *"* && "$arguments" == *"--no-location"* && "$arguments" == *"--globoff"* ]] || exit 98
     if [[ "$url" == https:* ]]; then
       printf '200\n'
     else
@@ -218,6 +218,11 @@ STUB
   run bash "$scripts/verify-site-origin-sha.sh" example.com http --health
   [ "$status" -eq 0 ]
   [ "$(cat "$TRACE")" = $'http://example.com/\nhttps://example.com/en/' ]
+  : > "$TRACE"
+  export HEALTH_REDIRECT='https://example.com/en/[1-3]'
+  run bash "$scripts/verify-site-origin-sha.sh" example.com http --health
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TRACE")" = $'http://example.com/\nhttps://example.com/en/[1-3]' ]
   : > "$TRACE"
   export HEALTH_REDIRECT=https://other.example/
   run bash "$scripts/verify-site-origin-sha.sh" example.com http --health

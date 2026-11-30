@@ -46,7 +46,13 @@ rollback_and_verify_webroot() {
   [[ ! -e "$failed" && ! -L "$failed" ]] || return 2
   mv -T -- "$dst" "$failed" || return
   [[ -n "$predecessor" ]] || return 0
-  mv -T -- "$predecessor" "$dst" || return
+  if ! mv -T -- "$predecessor" "$dst"; then
+    echo "::error::Could not restore the predecessor archive." >&2
+    if ! mv -T -- "$failed" "$dst"; then
+      echo "::error::Could not recover the live path after the failed rollback." >&2
+    fi
+    return 1
+  fi
   restored_inode="$(stat -c '%d:%i' -- "$dst")" || return
   for record in "$generation_state"/[0-9]*/inode; do
     [[ -f "$record" && ! -L "$record" ]] || continue
@@ -65,6 +71,8 @@ rollback_and_verify_webroot() {
   fi
   if [[ ! -f "$sha_record" || -L "$sha_record" ]] ||
     ! IFS= read -r restored_sha < "$sha_record" ||
+    ! [[ "$restored_sha" =~ ^[0-9a-f]{40}$ ]] ||
+    ! cmp -s -- "$sha_record" <(printf '%s\n' "$restored_sha") ||
     ! bash "$origin_helper" "$domain" "$scheme" "$restored_sha"; then
     echo "::error::Restored origin did not serve its recorded source revision." >&2
     return 1
