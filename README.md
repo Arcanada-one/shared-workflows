@@ -17,11 +17,13 @@ Push-to-main deploy for static / PHP sites onto the `arcana-www` self-hosted
 runner. Atomic install via temp-dir + double `mv` (opcache-safe — no fpm reload
 needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 
-Pipeline: checkout → disk preflight → optional build → footer build stamp →
-validate Cloudflare purge inputs → atomic install → origin health check →
-Cloudflare cache purge → public generation verification → prune eligible
-archives. A failed step triggers the
-Ops Bot notification.
+Pipeline: checkout the requested commit → read live main → disk preflight →
+optional build → footer build stamp → validate Cloudflare purge inputs →
+read live main under the webroot lock → atomic install → origin health and
+full SHA verification → Cloudflare cache purge → public full SHA verification →
+prune eligible archives. A superseded main push skips deployment. A stale
+manual dispatch or a failed live-main read fails the job. A failed step triggers
+the Ops Bot notification.
 
 **Disk controls.** Before dependency installation/build, the workflow warns at
 80% filesystem usage and fails at 90%. The publish rsync excludes dependency and
@@ -48,26 +50,28 @@ immediately. Input `cloudflare_purge` (default `required`):
 - `off` — skip purge entirely.
 
 Input `cloudflare_zone` defaults to `auto`, which resolves the deployed domain's
-zone before the webroot moves. Set `cloudflare_zone: none` only for a non-Cloudflare
+zone before the webroot moves. The unique returned zone must have the requested
+domain name. Set `cloudflare_zone: none` only for a non-Cloudflare
 domain with `optional` or `off` mode. Pairing `none` with `required` fails before
 installation. An allowed skip logs the decision without making a request.
 Grant the token `Zone.Zone:Read` and `Cache Purge:Purge` for the target zone.
 HTTP errors, ambiguous zone results and unsuccessful API responses fail the
-workflow. A failed purge leaves a healthy origin and its predecessor in place
-and skips pruning. An origin health failure restores the predecessor from the
-same install. The public check requires HTTP 200 and the unique attempt
-marker at its HTTPS `.well-known` URL before recording a verified generation.
-A failed public response restores the predecessor. An explicit purge skip does
-not write a verification record or trigger pruning. Each bearer enters through
-step-local environment mapping. The shell clears the inherited binding before
-launching any child process. Curl receives bearer configuration on stdin with
-redirect following disabled.
+workflow. Before purge, the workflow confirms origin health and reads the full
+commit SHA from an attempt-specific `.well-known` URL on loopback. Origin probes
+bypass proxies. The health probe follows only bounded redirects within the
+configured origin, allowing HTTP to upgrade to HTTPS. The public check requires
+HTTP 200, normal HTTPS verification and the same full SHA. Successful probes
+report the observed SHA.
 
-The post-deploy health check follows redirects (`curl -L`) and accepts any
-final `2xx`: a site whose `/` issues a language/canonical redirect
-(e.g. `/` → `/en/`) is healthy when the chain lands on a `2xx`. A `3xx` that
-`-L` cannot follow (off-host `Location`), or any `4xx`/`5xx`/connection error,
-triggers rollback to the previous webroot.
+A failed required purge leaves the verified origin and its predecessor in place
+and skips public verification and pruning. A failed origin or public readback
+restores the predecessor from the same install, then verifies its health and
+its full SHA when the archive has a recorded SHA. Legacy archives have a health
+readback and no full SHA claim. An explicit purge skip does not write a public
+verification record or trigger pruning. Each bearer enters through a step-local
+environment mapping. The shell clears the inherited binding before launching any
+child process. Curl receives bearer configuration on stdin with redirect
+following disabled.
 
 Caller example (in a private site repo, `.github/workflows/deploy.yml`):
 

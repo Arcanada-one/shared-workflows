@@ -127,7 +127,7 @@ case "$CURL_SCENARIO" in
     printf '%s\n' '{"success":true,"result":[]}'
     ;;
   multiple-zones)
-    printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"},{"id":"fedcba9876543210fedcba9876543210"}]}'
+    printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef","name":"example.com"},{"id":"fedcba9876543210fedcba9876543210"}]}'
     ;;
   auth-error)
     if [[ "$*" == *"-fsS"* ]]; then
@@ -140,13 +140,20 @@ case "$CURL_SCENARIO" in
     printf '%s\n' '{"success":false,"errors":[{"code":10000,"message":"SENSITIVE_LOOKUP_API_BODY","success":true}]}'
     ;;
   purge-http-error|purge-api-error|purge-redirect|lookup-redirect)
-    printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'
+    printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef","name":"example.com"}]}'
+    ;;
+  wrong-zone|missing-zone-name)
+    if [[ "$CURL_SCENARIO" == wrong-zone ]]; then
+      printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef","name":"other.example"}]}'
+    else
+      printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'
+    fi
     ;;
   noncompact-success)
     printf '%s\n' '{
       "success" : true,
       "result" : [
-        { "id" : "0123456789abcdef0123456789abcdef" }
+        { "id" : "0123456789abcdef0123456789abcdef", "name": "EXAMPLE.COM" }
       ]
     }'
     ;;
@@ -329,19 +336,23 @@ assert_curl_entry_redacted() {
         sed -n 's/^[[:space:]]*uses:[[:space:]]*//p'
     )
 
-    mapfile -t refs < <(
-      sed 's/[[:space:]]*#.*$//' "$workflow" |
-        sed -n 's/^[[:space:]]*ref:[[:space:]]*//p'
-    )
-    [ "${#refs[@]}" -eq 1 ] || return 1
-    [ "${refs[0]}" = '${{ job.workflow_sha }}' ] || return 1
+    python3 - "$workflow" <<'PYTHON' || return 1
+import sys
+import yaml
 
-    mapfile -t repositories < <(
-      sed 's/[[:space:]]*#.*$//' "$workflow" |
-        sed -n 's/^[[:space:]]*repository:[[:space:]]*//p'
-    )
-    [ "${#repositories[@]}" -eq 1 ] || return 1
-    [ "${repositories[0]}" = '${{ job.workflow_repository }}' ] || return 1
+with open(sys.argv[1]) as file:
+    workflow = yaml.safe_load(file)
+checkouts = [step["with"] for job in workflow["jobs"].values() for step in job["steps"]
+             if step.get("uses", "").startswith("actions/checkout@")]
+controls = [step for step in checkouts if "repository" in step]
+assert len(controls) == 1
+assert controls[0]["repository"] == "${{ job.workflow_repository }}"
+assert controls[0]["ref"] == "${{ job.workflow_sha }}"
+if sys.argv[1].endswith("deploy-static-site.yml"):
+    site = [step for step in checkouts if "repository" not in step]
+    assert len(site) == 1 and site[0]["ref"] == "${{ github.sha }}"
+    assert all(step["persist-credentials"] is False for step in checkouts)
+PYTHON
   done
 }
 
@@ -392,7 +403,7 @@ assert_curl_entry_redacted() {
   run_cloudflare_step multiple-zones
   assert_cloudflare_outputs_redacted \
     && [ "$status" -ne 0 ] \
-    && [[ "$output" == *"unambiguous zone result"* ]] \
+    && [[ "$output" == *"matching the requested domain"* ]] \
     && [ "$(cat "$CURL_LOG")" = lookup ]
 }
 
@@ -504,14 +515,13 @@ assert_curl_entry_redacted() {
 
 @test "workflow and action run bodies contain no credential expressions" {
   repo="$BATS_TEST_DIRNAME/.."
-  scan="$BATS_TEST_DIRNAME/fixtures/credential-run-expressions.awk"
-  shopt -s nullglob
-  run awk -f "$scan" "$repo"/.github/workflows/*.{yml,yaml} "$repo"/.github/actions/*/action.{yml,yaml}
+  scan="$BATS_TEST_DIRNAME/fixtures/check-credential-expressions.py"
+  run python3 "$scan" "$repo/.github"
   [ "$status" -eq 0 ]
 }
 
 @test "credential expression scan rejects inline and multiline run bodies" {
-  scan="$BATS_TEST_DIRNAME/fixtures/credential-run-expressions.awk"
+  scan="$BATS_TEST_DIRNAME/fixtures/check-credential-expressions.py"
   fixture="$BATS_TEST_TMPDIR/credential-expressions.yml"
   cat > "$fixture" <<'YAML'
 steps:
@@ -526,10 +536,14 @@ steps:
       echo '${{ steps.auth.outputs.registry_token }}'
   - run: |
       echo '${{ toJSON(secrets.CF_API_TOKEN) }}'
+  - run : echo '${{ github["token"] }}'
+  - { run: "echo '${{ secrets.SYNTHETIC }}'", shell: bash }
+  - run: echo '${{ env.CAP }}'
+  - run: echo '${{ inputs.github-token }}'
 YAML
-  run awk -f "$scan" "$fixture"
+  run python3 "$scan" "$fixture"
   [ "$status" -eq 1 ] &&
-    [ "$(printf '%s\n' "$output" | grep -c 'credential expression inside run')" -eq 4 ]
+    [ "$(printf '%s\n' "$output" | grep -c 'credential expression inside run')" -eq 8 ]
 }
 
 @test "Cloudflare refuses a redirect status at either API boundary" {
@@ -548,4 +562,16 @@ YAML
   touch -t 202601010101 "$parent/site.old.previous"
   run env WEBROOT_PARENT="$parent" PRESERVE_GENERATION="$parent/site.old.previous" bash "$PRUNE_SCRIPT" site
   [ "$status" -eq 0 ] && [ -d "$parent/site.old.previous" ]
+}
+
+@test "Cloudflare rejects a unique zone with the wrong or omitted zone name" {
+  setup_cloudflare_fixture
+  for scenario in wrong-zone missing-zone-name; do
+    : > "$CURL_LOG"
+    run_cloudflare_step "$scenario"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"matching the requested domain"* ]]
+    [ "$(cat "$CURL_LOG")" = lookup ]
+    [ ! -s "$CF_WORK/lookup-output" ]
+  done
 }

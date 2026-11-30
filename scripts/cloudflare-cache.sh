@@ -54,15 +54,16 @@ case "$operation" in
   lookup)
     zones_resp="$(cloudflare_request --max-time 20 --get \
       --data-urlencode "name=$DOMAIN" "https://api.cloudflare.com/client/v4/zones")"
-    if ! zone="$(jq -ser '
+    if ! zone="$(jq -ser --arg domain "$DOMAIN" '
       select(length == 1) | .[0]
       | select(.success == true and (.result | type) == "array") | .result
       | if length == 0 then ""
-        elif length == 1 then .[0].id | strings | select(test("\\A[0-9a-f]{32}\\z"))
+        elif length == 1 then .[0] | select((.name | strings | ascii_downcase) == ($domain | ascii_downcase))
+          | .id | strings | select(test("\\A[0-9a-f]{32}\\z"))
         else empty
         end
     ' 2>/dev/null <<< "$zones_resp")"; then
-      echo "::error::Cloudflare zone lookup did not report success and an unambiguous zone result." >&2
+      echo "::error::Cloudflare zone lookup did not report success and one zone matching the requested domain." >&2
       exit 1
     fi
     if [ -z "$zone" ]; then

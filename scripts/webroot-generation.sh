@@ -28,11 +28,16 @@ allocate_webroot_generation() {
 }
 
 rollback_webroot_generation() {
-  local dst="$1" predecessor="$2" marker="$3"
-  [[ -n "$predecessor" ]] || return 0
+  local dst="$1" predecessor="$2" inode="$3" broken
   [[ "$predecessor" == "$dst.old.g"* && -d "$predecessor" && ! -L "$predecessor" ]] || return 2
   # Only undo the still-live attempt that failed verification.
-  [[ -f "$dst/.well-known/$marker" && ! -L "$dst/.well-known/$marker" ]] || return 2
-  mv -T -- "$dst" "$dst.broken.${predecessor##*.}"
-  mv -T -- "$predecessor" "$dst"
+  [[ -d "$dst" && ! -L "$dst" && "$inode" =~ ^[0-9]+:[0-9]+$ &&
+     "$(stat -c '%d:%i' -- "$dst")" == "$inode" ]] || return 2
+  broken="$dst.broken.${predecessor##*.}"
+  [[ ! -e "$broken" && ! -L "$broken" ]] || return 2
+  mv -T -- "$dst" "$broken" || return
+  if ! mv -T -- "$predecessor" "$dst"; then
+    mv -T -- "$broken" "$dst"
+    return 1
+  fi
 }

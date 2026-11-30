@@ -5,30 +5,48 @@
 setup() {
   WORKFLOW="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
   STEP="$BATS_TEST_TMPDIR/install-step.sh"
+  AUTH_STEP="$BATS_TEST_TMPDIR/authorize.sh"
+  SHA=0123456789abcdef0123456789abcdef01234567
+  OTHER_SHA=abcdef012345abcdef012345abcdef012345abcd
   WWW="$BATS_TEST_TMPDIR/www"
   WORK="$BATS_TEST_TMPDIR/checkout"
   mkdir -p "$WWW/site" "$WORK/.shared-workflows/scripts" "$BATS_TEST_TMPDIR/bin"
-  cp "$BATS_TEST_DIRNAME/../scripts/"{sync-publish-tree,webroot-generation}.sh "$WORK/.shared-workflows/scripts/"
+  cp "$BATS_TEST_DIRNAME/../scripts/"{sync-publish-tree,webroot-generation,check-site-main}.sh "$WORK/.shared-workflows/scripts/"
   printf old-site > "$WWW/site/index.html"
   printf new-site > "$WORK/index.html"
   chmod 755 "$WORK"
-  awk '
-    /^      - name: Atomic install/ { in_step = 1; next }
+  workflow_step 'Atomic install' | sed "s#\"/var/www/#\"$WWW/#" > "$STEP"
+  workflow_step 'Check live main before deployment authorization' > "$AUTH_STEP"
+  grep -qF "dst=\"$WWW/\${WEBROOT}\"" "$STEP"
+  stub_readbacks
+}
+
+workflow_step() {
+  awk -v step="$1" '
+    index($0, "      - name: " step) == 1 { in_step = 1; next }
     in_step && /^        run: \|$/ { in_run = 1; next }
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
-  ' "$WORKFLOW" | sed "s#\"/var/www/#\"$WWW/#" > "$STEP"
-  grep -qF "dst=\"$WWW/\${WEBROOT}\"" "$STEP"
+  ' "$WORKFLOW"
 }
 
 teardown() {
   chmod -R u+rwX "$BATS_TEST_TMPDIR" 2>/dev/null || true
 }
 
-install_step() {
+run_workflow_step() {
+  local file="$1"
   : > "$BATS_TEST_TMPDIR/install-output"
-  run env WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
-    bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$STEP"
+  run env WEBROOT=site PUBLISH_DIR=. GITHUB_SHA="$SHA" GITHUB_REPOSITORY=sample-org/sample-site \
+    GITHUB_EVENT_NAME="${EVENT:-push}" GITHUB_REF="${REF:-refs/heads/main}" \
+    GH_DEPLOY_TOKEN=synthetic-github-bearer main_token=synthetic-ambient \
+    EXPECTED_MAIN="${LIVE_MAIN:-$SHA}" GITHUB_SCENARIO="${GITHUB_SCENARIO:-ok}" \
+    STUB_LOG="$BATS_TEST_TMPDIR/stub.log" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" \
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash -c 'cd "$1" && bash -a "$2"' _ "$WORK" "$file"
+}
+
+install_step() {
+  run_workflow_step "$STEP"
 }
 
 # after_copy SHELL-LINE: a stand-in rsync that copies for real and then runs the line with $staging set.
@@ -135,38 +153,13 @@ live_site_untouched() {
     [ "$(cat "$second/index.html")" = new-site ]
 }
 
-@test "failed origin health restores precisely the archive from this install" {
-  install_step
-  [ "$status" -eq 0 ]
-  IFS= read -r predecessor < "$BATS_TEST_TMPDIR/install-output"
-  predecessor="${predecessor#predecessor=}"
-  mkdir "$WWW/site.old.unrelated"
-  printf unrelated > "$WWW/site.old.unrelated/index.html"
-  printf '#!/bin/sh\nprintf 503\nexit 22\n' > "$BATS_TEST_TMPDIR/bin/curl"
-  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
-  awk '
-    /^      - name: Health check with rollback/ { in_step = 1; next }
-    in_step && /^        run: \|$/ { in_run = 1; next }
-    in_run && /^      - name:/ { exit }
-    in_run { sub(/^          /, ""); print }
-  ' "$WORKFLOW" | sed "s#\"/var/www/#\"$WWW/#" > "$BATS_TEST_TMPDIR/health.sh"
-  generation="$(sed -n 's/^generation=//p' "$BATS_TEST_TMPDIR/install-output")"
-  beacon="$(sed -n 's/^beacon=//p' "$BATS_TEST_TMPDIR/install-output")"
-  run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" GENERATION="$generation" BEACON="$beacon" \
-    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$BATS_TEST_TMPDIR/health.sh"
-  [ "$status" -eq 1 ] &&
-    [ "$(cat "$WWW/site/index.html")" = old-site ] &&
-    [ "$(cat "$WWW/site.old.unrelated/index.html")" = unrelated ] &&
-    [ "$(cat "$WWW/site.broken.${predecessor##*.}/index.html")" = new-site ]
-}
-
 read_attempt() {
   predecessor="$(sed -n 's/^predecessor=//p' "$BATS_TEST_TMPDIR/install-output")"
   generation="$(sed -n 's/^generation=//p' "$BATS_TEST_TMPDIR/install-output")"
   beacon="$(sed -n 's/^beacon=//p' "$BATS_TEST_TMPDIR/install-output")"
 }
 
-stub_public_readback() {
+stub_readbacks() {
   cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -176,28 +169,204 @@ if [[ "$*" == *"/purge_cache"* ]]; then
   printf '{"success":false}\n200'
   exit 0
 fi
-[[ "$1" == --disable && "$2" == --no-location && "$3 $4" == "--proto =https" ]]
-[[ "${*: -1}" == "https://example.com/.well-known/shared-deploy-$EXPECTED.txt" ]]
-printf '%s\n%s' "$PUBLIC_BODY" "$PUBLIC_STATUS"
+url="${*: -1}"
+case "$url" in
+  https://api.github.com/repos/sample-org/sample-site/git/ref/heads/main)
+    [[ -z "${GH_DEPLOY_TOKEN+x}${main_token+x}" && "$*" != *synthetic-github-bearer* ]]
+    [[ "$1" == --disable && "$2 $3" == '--config -' && "$*" == *--no-location* ]]
+    IFS= read -r config
+    [[ "$config" == 'header = "Authorization: Bearer synthetic-github-bearer"' ]]
+    echo main >> "$STUB_LOG"
+    case "$GITHUB_SCENARIO" in
+      ok) printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}\n200' "$EXPECTED_MAIN" ;;
+      malformed) printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"short"}}\n200' ;;
+      redirect) printf '\n302' ;;
+      denied) exit 22 ;;
+    esac
+    ;;
+  *)
+    [[ "$1" == --disable && "$2" == --no-location ]]
+    if [[ "$*" == *--resolve* ]]; then
+      [[ "$*" == *"--noproxy *"* && "$*" == *127.0.0.1* ]]
+      [[ "$url" == http://example.com/* || "$url" == https://example.com/* ]]
+      printf 'origin %s\n' "$url" >> "$STUB_LOG"
+      case "$url" in
+        */.well-known/shared-deploy-"$EXPECTED".txt)
+          printf '%s\n%s' "$ORIGIN_BODY" "$ORIGIN_STATUS"
+          ;;
+        */.well-known/*)
+          if [[ -n "${RESTORED_BODY:-}" ]]; then
+            printf '%s\n200' "$RESTORED_BODY"
+          else
+            printf '%s\n200' "$(cat -- "$FIXTURE_WEBROOT/.well-known/${url##*/}")"
+          fi
+          ;;
+        *)
+          case "${HEALTH_MODE:-ok}" in
+            ok) printf '200\n' ;;
+            cross-origin) printf '302\nhttps://other.example/' ;;
+            same-origin)
+              if [[ "$url" == http://example.com/ ]]; then
+                printf '302\nhttps://example.com/en/'
+              else
+                printf '200\n'
+              fi
+              ;;
+          esac
+          ;;
+      esac
+    else
+      [[ "$*" != *--insecure* && "$3 $4" == "--proto =https" ]]
+      [[ "$url" == "https://example.com/.well-known/shared-deploy-$EXPECTED.txt" ]]
+      echo public >> "$STUB_LOG"
+      if [[ "${PUBLIC_NUL:-false}" == true ]]; then printf '\0'; fi
+      printf '%s\n%s' "$PUBLIC_BODY" "$PUBLIC_STATUS"
+    fi
+    ;;
+esac
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/curl"
 }
 
 verify_attempt() {
   run env WEBROOT_PARENT="$WWW" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
-    EXPECTED="$generation-$beacon" PUBLIC_BODY="$1" PUBLIC_STATUS="${2:-200}" \
-    bash "$BATS_TEST_DIRNAME/../scripts/verify-webroot-generation.sh" example.com site \
-      "$generation" "$beacon" "$predecessor"
+    EXPECTED="$generation-$beacon" PUBLIC_BODY="$1" PUBLIC_STATUS="${2:-200}" PUBLIC_NUL="${PUBLIC_NUL:-false}" \
+    ORIGIN_BODY="${ORIGIN_BODY-$SHA}" ORIGIN_STATUS="${ORIGIN_STATUS:-200}" \
+    FIXTURE_WEBROOT="$WWW/site" RESTORED_BODY="${RESTORED_BODY:-}" HEALTH_MODE="${HEALTH_MODE:-ok}" \
+    STUB_LOG="$BATS_TEST_TMPDIR/stub.log" \
+    bash "$BATS_TEST_DIRNAME/../scripts/verify-webroot-generation.sh" "${OPERATION:-public}" example.com http site \
+      "$generation" "$beacon" "$SHA" "$predecessor"
+}
+
+@test "preflight succeeds for current main and skips stale pushes" {
+  run_workflow_step "$AUTH_STEP"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/install-output")" = proceed=true ]
+  LIVE_MAIN="$OTHER_SHA" run_workflow_step "$AUTH_STEP"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/install-output")" = proceed=false ]
+}
+
+@test "cutover rechecks live main and skips a push superseded after preflight" {
+  run_workflow_step "$AUTH_STEP"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/install-output")" = proceed=true ]
+  LIVE_MAIN="$OTHER_SHA" install_step
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WWW/site/index.html")" = old-site ]
+  [ ! -s "$BATS_TEST_TMPDIR/install-output" ]
+  [ "$(grep -cFx main "$BATS_TEST_TMPDIR/stub.log")" -eq 2 ]
+}
+
+@test "stale manual dispatch and GitHub API errors fail closed at both guards" {
+  for step in "$AUTH_STEP" "$STEP"; do
+    EVENT=workflow_dispatch LIVE_MAIN="$OTHER_SHA" run_workflow_step "$step"
+    [ "$status" -ne 0 ]
+    EVENT=workflow_dispatch REF=refs/heads/stale run_workflow_step "$step"
+    [ "$status" -ne 0 ]
+    for scenario in malformed redirect denied; do
+      GITHUB_SCENARIO="$scenario" run_workflow_step "$step"
+      [ "$status" -ne 0 ]
+      [[ "$output" == *"Could not verify the live main tip"* ]]
+    done
+    [ "$(cat "$WWW/site/index.html")" = old-site ]
+    [ ! -s "$BATS_TEST_TMPDIR/install-output" ]
+  done
+}
+
+@test "origin verifies the full SHA over direct loopback" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  OPERATION=origin verify_attempt "$SHA"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Origin deployment SHA verified: $SHA"* ]]
+}
+
+@test "origin health follows bounded same-domain language and HTTPS redirects" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  OPERATION=origin HEALTH_MODE=same-origin verify_attempt "$SHA"
+  [ "$status" -eq 0 ]
+  grep -Fx 'origin https://example.com/en/' "$BATS_TEST_TMPDIR/stub.log"
+}
+
+@test "wrong full origin SHA restores precisely the archive and verifies the legacy origin" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  mkdir "$WWW/site.old.unrelated"
+  printf unrelated > "$WWW/site.old.unrelated/index.html"
+  OPERATION=origin ORIGIN_BODY="$OTHER_SHA" verify_attempt "$SHA"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Restored legacy origin responded successfully"* ]]
+  [ "$(cat "$WWW/site/index.html")" = old-site ]
+  [ "$(cat "$WWW/site.old.unrelated/index.html")" = unrelated ]
+  [ "$(cat "$WWW/site.broken.${predecessor##*.}/index.html")" = new-site ]
+}
+
+@test "a cross-origin origin-health redirect is refused without a follow-up" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  OPERATION=origin HEALTH_MODE=cross-origin verify_attempt "$SHA"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$WWW/site/index.html")" = old-site ]
+  ! grep -q other.example "$BATS_TEST_TMPDIR/stub.log"
+}
+
+@test "public SHA mismatch restores and reads the predecessor's recorded full SHA" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  verify_attempt "$SHA"
+  [ "$status" -eq 0 ]
+  previous_sha="$SHA"
+  SHA="$OTHER_SHA"
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  verify_attempt "$previous_sha"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Restored origin SHA verified: $previous_sha"* ]]
+  [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
+}
+
+@test "rollback cannot report success when the restored origin serves the wrong SHA" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  printf second-site > "$WORK/index.html"
+  previous_sha="$SHA"
+  SHA="$OTHER_SHA"
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  RESTORED_BODY="$SHA" verify_attempt "$previous_sha"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Origin rollback could not be verified"* ]]
+  [[ "$output" != *"Restored origin SHA verified"* ]]
+  [ "$(cat "$WWW/site/index.html")" = new-site ]
+}
+
+@test "a missing candidate marker still permits a rollback of the exact installed inode" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  rm -- "$WWW/site/.well-known/shared-deploy-$generation-$beacon.txt"
+  OPERATION=origin verify_attempt "$SHA"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$WWW/site/index.html")" = old-site ]
 }
 
 @test "a later prune preserves the last verified origin across a failed purge" {
-  stub_public_readback
   printf verified-site > "$WORK/index.html"
   install_step
   [ "$status" -eq 0 ]
   read_attempt
   verified="$generation"
-  verify_attempt "$generation-$beacon"
+  verify_attempt "$SHA"
   [ "$status" -eq 0 ]
   [ -d "$WWW/.site.deploy-generations/$verified/verified" ]
 
@@ -227,7 +396,7 @@ verify_attempt() {
   [ "$(cat "$protected/index.html")" = verified-site ]
   [ "$(cat "$predecessor/index.html")" = purge-failed-site ]
 
-  verify_attempt "$generation-$beacon"
+  verify_attempt "$SHA"
   [ "$status" -eq 0 ]
   [ -d "$WWW/.site.deploy-generations/$generation/verified" ]
   run env WEBROOT_PARENT="$WWW" PRESERVE_GENERATION="$predecessor" \
@@ -240,8 +409,17 @@ verify_attempt() {
   install_step
   [ "$status" -eq 0 ]
   read_attempt
-  stub_public_readback
   verify_attempt older-public-response
+  [ "$status" -eq 1 ]
+  [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
+  [ "$(cat "$WWW/site/index.html")" = old-site ]
+}
+
+@test "public readback rejects extra binary bytes even when the text SHA matches" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  PUBLIC_NUL=true verify_attempt "$SHA"
   [ "$status" -eq 1 ]
   [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
   [ "$(cat "$WWW/site/index.html")" = old-site ]
