@@ -17,17 +17,17 @@ Push-to-main deploy for static / PHP sites onto the `arcana-www` self-hosted
 runner. Atomic install via temp-dir + double `mv` (opcache-safe — no fpm reload
 needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 
-Pipeline: checkout → disk preflight → optional `build` → footer build-stamp →
-filtered atomic install → health check (rollback on failure) → retain two rollback
-generations → Cloudflare cache purge according to the configured mode →
-Ops Bot notify on failure.
+Pipeline: checkout → disk preflight → optional build → footer build stamp →
+validate Cloudflare purge inputs → atomic install → origin health check →
+Cloudflare cache purge → prune eligible archives. A failed step triggers the
+Ops Bot notification.
 
 **Disk controls.** Before dependency installation/build, the workflow warns at
 80% filesystem usage and fails at 90%. The publish rsync excludes dependency and
 cache directories (`node_modules`, `.cache`, `.venv`, and equivalents) at every
-depth while preserving legitimate `dist`/`build` content. After a green health
-check, it keeps the two newest `${webroot}.old.<sha>` rollback generations and
-removes only older controlled-name directories.
+depth while preserving legitimate `dist`/`build` content. After a successful purge or
+explicit skip, it keeps the two newest rollback generations and protects the
+exact predecessor of the current deployment.
 
 **Footer build-stamp.** Before the atomic install the workflow writes
 `build-info.php` (`$config['build_sha'] = '<short-sha>'`) from this site repo's
@@ -45,12 +45,16 @@ immediately. Input `cloudflare_purge` (default `required`):
 - `optional` — log a skip when the secret is unset or the zone lookup is empty.
 - `off` — skip purge entirely.
 
-Input `cloudflare_zone` defaults to `auto`, which looks up the deployed domain's
-zone. Set `cloudflare_zone: none` only for a domain that does not use Cloudflare.
-The workflow then logs the skip without making a request or requiring a token.
+Input `cloudflare_zone` defaults to `auto`, which resolves the deployed domain's
+zone before the webroot moves. Set `cloudflare_zone: none` only for a non-Cloudflare
+domain with `optional` or `off` mode. Pairing `none` with `required` fails before
+installation. An allowed skip logs the decision without making a request.
 Grant the token `Zone.Zone:Read` and `Cache Purge:Purge` for the target zone.
 HTTP errors, ambiguous zone results and unsuccessful API responses fail the
-workflow. The purge runs after installation and health verification.
+workflow. A failed purge leaves a healthy origin and its predecessor in place
+and skips pruning. An origin health failure restores the predecessor from the
+same install. Both bearer credentials reach curl through config on stdin with
+redirect following disabled.
 
 The post-deploy health check follows redirects (`curl -L`) and accepts any
 final `2xx`: a site whose `/` issues a language/canonical redirect

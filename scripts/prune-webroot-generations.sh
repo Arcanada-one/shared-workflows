@@ -4,6 +4,7 @@ set -euo pipefail
 webroot="${1:-}"
 parent="${WEBROOT_PARENT:-/var/www}"
 retain="${RETAIN_GENERATIONS:-2}"
+preserve="${PRESERVE_GENERATION:-}"
 
 if [[ -z "$webroot" || "$webroot" == */* || "$webroot" == "." || "$webroot" == ".." ]]; then
   echo "[prune-webroot] unsafe webroot basename: ${webroot:-<empty>}" >&2
@@ -59,7 +60,8 @@ fi
 
 for (( index=retain; index<${#sorted[@]}; index++ )); do
   candidate="${sorted[$index]#*$'\t'}"
+  [[ "$candidate" != "$preserve" ]] || continue
   rm -rf -- "$candidate"
   echo "[prune-webroot] removed $candidate"
 done
-echo "[prune-webroot] retained $retain newest generation(s)"
+echo "[prune-webroot] retained $retain newest generation(s) and any protected predecessor"

@@ -26,7 +26,7 @@ teardown() {
 }
 
 install_step() {
-  run env WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+  run env WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
     bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$STEP"
 }
 
@@ -116,4 +116,43 @@ live_site_untouched() {
   mkdir -p "$BATS_TEST_TMPDIR/used/.cache"
   run bash "$WORK/.shared-workflows/scripts/sync-publish-tree.sh" "$WORK" "$BATS_TEST_TMPDIR/used"
   [ "$status" -eq 1 ] && [[ "$output" == *"staging directory is not empty"* ]]
+}
+
+@test "repeated install at the same commit keeps distinct predecessor archives" {
+  install_step
+  [ "$status" -eq 0 ]
+  IFS= read -r first < "$BATS_TEST_TMPDIR/install-output"
+  first="${first#predecessor=}"
+  printf newer-site > "$WORK/index.html"
+  : > "$BATS_TEST_TMPDIR/install-output"
+  install_step
+  [ "$status" -eq 0 ]
+  IFS= read -r second < "$BATS_TEST_TMPDIR/install-output"
+  second="${second#predecessor=}"
+  [ "$first" != "$second" ] &&
+    [ "$(cat "$first/index.html")" = old-site ] &&
+    [ "$(cat "$second/index.html")" = new-site ]
+}
+
+@test "failed origin health restores precisely the archive from this install" {
+  install_step
+  [ "$status" -eq 0 ]
+  IFS= read -r predecessor < "$BATS_TEST_TMPDIR/install-output"
+  predecessor="${predecessor#predecessor=}"
+  mkdir "$WWW/site.old.unrelated"
+  printf unrelated > "$WWW/site.old.unrelated/index.html"
+  printf '#!/bin/sh\nprintf 503\nexit 22\n' > "$BATS_TEST_TMPDIR/bin/curl"
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+  awk '
+    /^      - name: Health check with rollback/ { in_step = 1; next }
+    in_step && /^        run: \|$/ { in_run = 1; next }
+    in_run && /^      - name:/ { exit }
+    in_run { sub(/^          /, ""); print }
+  ' "$WORKFLOW" | sed "s#\"/var/www/#\"$WWW/#" > "$BATS_TEST_TMPDIR/health.sh"
+  run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" \
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_TMPDIR/health.sh"
+  [ "$status" -eq 1 ] &&
+    [ "$(cat "$WWW/site/index.html")" = old-site ] &&
+    [ "$(cat "$WWW/site.old.unrelated/index.html")" = unrelated ] &&
+    [ "$(cat "$WWW/site.broken.${predecessor##*.}/index.html")" = new-site ]
 }

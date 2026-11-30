@@ -59,7 +59,7 @@ if [[ "$CURL_SCENARIO" == opsbot-* ]]; then
   token=synthetic-opsbot-key
 fi
 if [[ ${CF_API_TOKEN+x} || ${OPSBOT_KEY+x} || ${cf_token+x} || ${opsbot_key+x} ||
-      "$*" == *"$token"* || "$1 $2 $3" != "--disable --config -" ]] ||
+      "$*" == *"$token"* || "$1 $2 $3" != "--disable --config -" || "$*" != *"--max-redirs 0"* || "$*" == *" -L "* || "$*" == *" --location "* ]] ||
    ! IFS= read -r config ||
    [[ "$config" != "header = \"Authorization: Bearer $token\"" ]]; then
   printf '%s\n' "unexpected credential transport" >> "$CURL_LOG"
@@ -72,7 +72,11 @@ if [[ "$CURL_SCENARIO" == opsbot-* ]]; then
   if [[ "$CURL_SCENARIO" == opsbot-error ]]; then
     exit 22
   fi
-  printf '%s\n' synthetic-notifier-response
+  if [[ "$CURL_SCENARIO" == opsbot-redirect ]]; then
+    printf 302
+    exit 0
+  fi
+  printf 204
   exit 0
 fi
 if [[ "$*" == *"/purge_cache"* ]]; then
@@ -89,7 +93,7 @@ if [[ "$*" == *"/purge_cache"* ]]; then
     purge-api-error)
       printf '%s\n' '{"success":false,"errors":[{"message":"SENSITIVE_PURGE_API_BODY","success":true}]}'
       ;;
-    noncompact-success)
+    purge-redirect|noncompact-success)
       printf '%s\n' '{"success" : true}'
       ;;
     *)
@@ -97,6 +101,11 @@ if [[ "$*" == *"/purge_cache"* ]]; then
       exit 64
       ;;
   esac
+  if [[ "$CURL_SCENARIO" == purge-redirect ]]; then
+    printf '\n302'
+  else
+    printf '\n200'
+  fi
   exit 0
 fi
 
@@ -119,7 +128,7 @@ case "$CURL_SCENARIO" in
   api-error)
     printf '%s\n' '{"success":false,"errors":[{"code":10000,"message":"SENSITIVE_LOOKUP_API_BODY","success":true}]}'
     ;;
-  purge-http-error|purge-api-error)
+  purge-http-error|purge-api-error|purge-redirect|lookup-redirect)
     printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'
     ;;
   noncompact-success)
@@ -135,34 +144,48 @@ case "$CURL_SCENARIO" in
     exit 64
     ;;
 esac
+if [[ "$CURL_SCENARIO" == lookup-redirect ]]; then
+  printf '\n302'
+else
+  printf '\n200'
+fi
 EOF
   chmod +x "$CURL_BIN/curl"
 }
 
 setup_cloudflare_fixture() {
-  CF_SCRIPT="$BATS_TEST_TMPDIR/cloudflare-purge.sh"
-  CF_TEMPLATE="$BATS_TEST_TMPDIR/cloudflare-purge.template"
-  extract_curl_step "Cloudflare cache purge " "$CF_TEMPLATE" || return 1
+  CF_WORK="$BATS_TEST_TMPDIR/checkout"
+  mkdir -p "$CF_WORK/.shared-workflows/scripts"
+  cp "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" "$CF_WORK/.shared-workflows/scripts/"
+  extract_curl_step "Validate Cloudflare purge inputs" "$CF_WORK/lookup.template" || return 1
+  extract_curl_step "Cloudflare cache purge " "$CF_WORK/purge.template" || return 1
   setup_curl_fixture
 }
 
 run_cloudflare_step() {
-  local token_json='"synthetic-test-token"'
-  if [ "$#" -ge 4 ]; then
+  local token_json
+  local mode="${2:-required}"
+  if [ "$#" -lt 4 ]; then
+    token_json='"synthetic-test-token"'
+  else
     token_json="$4"
   fi
-  render_curl_step "$CF_TEMPLATE" "$CF_SCRIPT" CF_API_TOKEN "$token_json" || return 1
-  run env -i \
-    DOMAIN=example.com \
-    CF_API_TOKEN=synthetic-ambient-key \
-    OPSBOT_KEY=synthetic-ambient-key \
-    CLOUDFLARE_PURGE_MODE="${2:-required}" \
-    CLOUDFLARE_ZONE="${3:-auto}" \
-    CURL_SCENARIO="$1" \
-    CURL_LOG="$CURL_LOG" \
-    CURL_CAPTURE="$CURL_CAPTURE" \
-    PATH="$CURL_BIN:$PATH" \
-    bash "$CF_SCRIPT"
+  render_curl_step "$CF_WORK/lookup.template" "$CF_WORK/lookup.sh" CF_API_TOKEN "$token_json" || return 1
+  render_curl_step "$CF_WORK/purge.template" "$CF_WORK/purge.sh" CF_API_TOKEN "$token_json" || return 1
+  run env -i DOMAIN=example.com CF_API_TOKEN=synthetic-ambient-key OPSBOT_KEY=synthetic-ambient-key \
+    CLOUDFLARE_PURGE_MODE="$mode" CLOUDFLARE_ZONE="${3:-auto}" \
+    CURL_SCENARIO="$1" CURL_LOG="$CURL_LOG" CURL_CAPTURE="$CURL_CAPTURE" PATH="$CURL_BIN:$PATH" \
+    GITHUB_OUTPUT="$CF_WORK/lookup-output" bash -c '
+      set -e
+      cd "$1"
+      bash -a lookup.sh
+      if [ -s "$GITHUB_OUTPUT" ]; then
+        IFS= read -r line < "$GITHUB_OUTPUT"
+        CLOUDFLARE_ZONE_ID="${line#zone=}" bash -a purge.sh
+      elif [ "$CLOUDFLARE_PURGE_MODE" = required ]; then
+        exit 90
+      fi
+    ' _ "$CF_WORK"
 }
 
 assert_cloudflare_outputs_redacted() {
@@ -186,7 +209,7 @@ run_opsbot_step() {
     CURL_LOG="$CURL_LOG" \
     CURL_CAPTURE="$CURL_CAPTURE" \
     PATH="$CURL_BIN:$PATH" \
-    bash "$script"
+    bash -a "$script"
 }
 
 assert_curl_entry_redacted() {
@@ -255,16 +278,25 @@ assert_curl_entry_redacted() {
   [ "$status" -eq 3 ] && [ -d "$parent/site" ]
 }
 
-@test "workflow invokes disk check before optional build and prunes after health" {
+@test "workflow checks the purge inputs before install and prunes after health and purge" {
   workflow="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
   disk_line="$(grep -n 'Check disk capacity before build' "$workflow" | cut -d: -f1)"
   build_line="$(grep -n 'Optional build step' "$workflow" | cut -d: -f1)"
   health_line="$(grep -n 'Health check with rollback' "$workflow" | cut -d: -f1)"
   prune_line="$(grep -n 'Prune old webroot generations' "$workflow" | cut -d: -f1)"
+  preflight_line="$(grep -n 'Validate Cloudflare purge inputs' "$workflow" | cut -d: -f1)"
+  install_line="$(grep -n -- '- name: Atomic install' "$workflow" | cut -d: -f1)"
+  purge_line="$(grep -n -- '- name: Cloudflare cache purge' "$workflow" | cut -d: -f1)"
+  notify_line="$(grep -n -- '- name: Notify Ops Bot on failure' "$workflow" | cut -d: -f1)"
   [ -n "$disk_line" ] \
     && [ -n "$prune_line" ] \
     && [ "$disk_line" -lt "$build_line" ] \
-    && [ "$prune_line" -gt "$health_line" ]
+    && [ "$preflight_line" -lt "$install_line" ] \
+    && [ "$install_line" -lt "$health_line" ] \
+    && [ "$health_line" -lt "$purge_line" ] \
+    && [ "$purge_line" -lt "$prune_line" ] \
+    && [ "$prune_line" -lt "$notify_line" ] \
+    && grep -qF 'if: failure()' "$workflow"
 }
 
 @test "generated build stamp is guarded against direct web execution" {
@@ -329,11 +361,19 @@ assert_curl_entry_redacted() {
     && [ "$(cat "$CURL_LOG")" = lookup ]
 }
 
-@test "Cloudflare explicit none skips required mode without a token or a request" {
+@test "Cloudflare required with explicit none fails before any request" {
   setup_cloudflare_fixture
   run_cloudflare_step empty-zone required none '""'
+  [ "$status" -eq 1 ] \
+    && [[ "$output" == *"incompatible with cloudflare_purge=required"* ]] \
+    && [ ! -e "$CURL_LOG" ]
+}
+
+@test "Cloudflare optional with explicit none skips without a request" {
+  setup_cloudflare_fixture
+  run_cloudflare_step empty-zone optional none '""'
   [ "$status" -eq 0 ] \
-    && [[ "$output" == *"cloudflare_zone=none — skipping Cloudflare cache purge."* ]] \
+    && [[ "$output" == *"skipped by configuration"* ]] \
     && [ ! -e "$CURL_LOG" ]
 }
 
@@ -449,4 +489,30 @@ assert_curl_entry_redacted() {
   [ "$status" -eq 0 ] \
     && [[ "$output" == *"notification failed (non-fatal)"* ]] \
     && assert_curl_entry_redacted 1
+}
+
+@test "Ops Bot refuses an authenticated redirect without a second request" {
+  run_opsbot_step opsbot-redirect '"synthetic-opsbot-key"'
+  [ "$status" -eq 0 ] \
+    && [[ "$output" == *"notification failed (non-fatal)"* ]] \
+    && [ "$(cat "$CURL_LOG")" = notify ] \
+    && assert_curl_entry_redacted 1
+}
+
+@test "Cloudflare refuses a redirect status at either API boundary" {
+  setup_cloudflare_fixture
+  run_cloudflare_step lookup-redirect
+  [ "$status" -eq 1 ] && [ "$(cat "$CURL_LOG")" = lookup ]
+  : > "$CURL_LOG"
+  : > "$CURL_CAPTURE"
+  run_cloudflare_step purge-redirect
+  [ "$status" -eq 1 ] && [ "$(cat "$CURL_LOG")" = $'lookup\npurge' ]
+}
+
+@test "pruning preserves this install's predecessor even when it is oldest" {
+  parent="$BATS_TEST_TMPDIR/retired"
+  mkdir -p "$parent/site.old.first" "$parent/site.old.second" "$parent/site.old.previous"
+  touch -t 202601010101 "$parent/site.old.previous"
+  run env WEBROOT_PARENT="$parent" PRESERVE_GENERATION="$parent/site.old.previous" bash "$PRUNE_SCRIPT" site
+  [ "$status" -eq 0 ] && [ -d "$parent/site.old.previous" ]
 }
