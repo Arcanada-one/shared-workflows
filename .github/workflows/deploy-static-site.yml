@@ -59,24 +59,19 @@ on:
       cloudflare_purge:
         description: >
           Post-deploy Cloudflare cache purge mode. `required` (default) fails the
-          job when the token is missing or the zone cannot be found. `optional`
-          allows a missing token or an empty zone result. `off` skips purge.
+          job when CF_API_TOKEN is not forwarded — callers must pass
+          `secrets.CF_API_TOKEN` (or inherit it). `optional` keeps the legacy
+          fail-soft skip when the secret is absent. `off` skips purge entirely.
         required: false
         type: string
         default: required
-      cloudflare_zone:
-        description: >
-          Use `auto` (default) to look up the deployed domain's zone. Set `none`
-          only for non-Cloudflare domains in optional or off mode.
-        required: false
-        type: string
-        default: auto
     secrets:
       # Declared optional at the secrets: schema level so callers can use
       # `secrets: inherit` or an explicit map. With cloudflare_purge=required
-      # and cloudflare_zone=auto (the defaults), callers must forward the token.
+      # (the default), a missing CF_API_TOKEN fails the purge step — callers must
+      # forward it. Ops Bot notification remains fail-soft when absent.
       CF_API_TOKEN:
-        description: Cloudflare API token (Zone.Zone:Read + Cache Purge:Purge) for the post-deploy cache purge. Required in required purge mode with cloudflare_zone=auto.
+        description: Cloudflare API token (Zone.Zone:Read + Cache Purge:Purge) for the post-deploy cache purge. Required unless cloudflare_purge is optional/off.
         required: false
       OPSBOT_URL:
         description: Ops Bot events endpoint for failure notifications. Optional.
@@ -158,24 +153,6 @@ jobs:
           sha="${PUBLIC_SOURCE_SHA:-$GITHUB_SHA}"
           bash .shared-workflows/scripts/write-build-info.sh "${PUBLISH_DIR}" "$sha"
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
-
-      - name: Validate Cloudflare purge inputs
-        if: steps.freshness.outputs.current == 'true'
-        id: cloudflare
-        env:
-          DOMAIN: ${{ inputs.domain }}
-          CLOUDFLARE_PURGE_MODE: ${{ inputs.cloudflare_purge }}
-          CLOUDFLARE_ZONE: ${{ inputs.cloudflare_zone }}
-          CF_API_TOKEN: ${{ inputs.cloudflare_zone != 'none' && inputs.cloudflare_purge != 'off' && secrets.CF_API_TOKEN || '' }}
-        run: |
-          set +x
-          set +a
-          unset cf_token opsbot_key cf_token_json
-          cf_token="${CF_API_TOKEN:-}"
-          unset CF_API_TOKEN OPSBOT_KEY
-          set -euo pipefail
-          cf_token_json="$(printf '%s' "$cf_token" | jq -Rs .)"
-          bash .shared-workflows/scripts/cloudflare-cache.sh lookup <<< "$cf_token_json"
 
       - name: Atomic install (temp-dir + double mv)
         if: steps.freshness.outputs.current == 'true'
@@ -313,26 +290,93 @@ jobs:
           fi
           echo "health check OK (${code}) for ${DOMAIN}"
 
-      - name: Cloudflare cache purge according to configured mode
+      - name: Cloudflare cache purge (opt-in)
         id: purge
-        if: steps.install.outputs.installed == 'true' && (steps.cloudflare.outputs.zone != '' || inputs.cloudflare_purge == 'required')
+        if: steps.install.outputs.installed == 'true'
         env:
           DOMAIN: ${{ inputs.domain }}
-          CLOUDFLARE_ZONE_ID: ${{ steps.cloudflare.outputs.zone }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_PURGE_MODE: ${{ inputs.cloudflare_purge }}
         run: |
           set +x
           set +a
-          unset cf_token opsbot_key cf_token_json
+          unset cf_token opsbot_key
           cf_token="${CF_API_TOKEN:-}"
           unset CF_API_TOKEN OPSBOT_KEY
           set -euo pipefail
-          cf_token_json="$(printf '%s' "$cf_token" | jq -Rs .)"
-          bash .shared-workflows/scripts/cloudflare-cache.sh purge <<< "$cf_token_json"
+          # Parity with Projects/Websites/deploy.sh Cloudflare purge: after the
+          # origin is updated, Cloudflare keeps serving cached HTML until the edge
+          # cache expires. Purge the deployed domain's zone so direct links reflect
+          # the deploy immediately.
+          # Mode (input cloudflare_purge / CLOUDFLARE_PURGE_MODE):
+          #   required (default) — missing CF_API_TOKEN fails the job (issue #9:
+          #     callers that omit secrets: forwarding used to "succeed" while never
+          #     purging). Rotate a live Zone.Zone:Read + Cache Purge token separately.
+          #   optional — legacy fail-soft skip when the secret is unset.
+          #   off — skip purge entirely.
+          # Non-CF domains (empty zone list) still skip with a note in required/optional.
+          # Runs only after a green health check (this step is unreached on rollback).
+          mode="${CLOUDFLARE_PURGE_MODE:-required}"
+          case "${mode}" in
+            required|optional|off) ;;
+            *)
+              echo "::error::cloudflare_purge must be required|optional|off (got '${mode}')." >&2
+              exit 1
+              ;;
+          esac
+          if [ "${mode}" = "off" ]; then
+            echo "NOTE: cloudflare_purge=off — skipping Cloudflare cache purge."
+            exit 0
+          fi
+          if [ -z "$cf_token" ]; then
+            if [ "${mode}" = "required" ]; then
+              echo "::error::CF_API_TOKEN is not set but cloudflare_purge=required. Forward secrets.CF_API_TOKEN from the caller (or use secrets: inherit). Do not hide a missing purge behind a green deploy." >&2
+              exit 1
+            fi
+            echo "NOTE: CF_API_TOKEN secret not set — skipping Cloudflare cache purge (edge self-expires)."
+            exit 0
+          fi
+          # Preserve the base lookup behavior while handing off its bearer on stdin.
+          if ! [[ "$cf_token" =~ ^[A-Za-z0-9_-]+$ ]]; then
+            echo "::error::CF_API_TOKEN has an invalid format." >&2
+            exit 1
+          fi
+          zones_resp="$(curl --disable --config - -fsS --max-redirs 0 --max-time 20 \
+            "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}" \
+            < <(printf 'header = "Authorization: Bearer %s"\n' "$cf_token"))"
+          if ! printf '%s' "${zones_resp}" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+            echo "::error::Cloudflare zone lookup did not report success." >&2
+            exit 1
+          fi
+          zone="$(printf '%s' "${zones_resp}" \
+            | tr -d '\r\n' \
+            | grep -Eo '"id"[[:space:]]*:[[:space:]]*"[0-9a-f]{32}"' \
+            | head -1 | grep -Eo '[0-9a-f]{32}' || true)"
+          if [ -z "${zone}" ]; then
+            echo "NOTE: ${DOMAIN} is not a Cloudflare zone — skipping purge."
+            exit 0
+          fi
+          echo "Purging Cloudflare cache for ${DOMAIN} (zone ${zone}) ..."
+          resp="$(curl --disable --config - -fsS --max-redirs 0 --max-time 30 -X POST \
+            --write-out '\n%{http_code}' \
+            "https://api.cloudflare.com/client/v4/zones/${zone}/purge_cache" \
+            -H "Content-Type: application/json" \
+            --data '{"purge_everything":true}' \
+            < <(printf 'header = "Authorization: Bearer %s"\n' "$cf_token"))"
+          if [[ "${resp##*$'\n'}" != 200 ]]; then
+            echo "::error::Cloudflare did not return HTTP 200." >&2
+            exit 1
+          fi
+          if ! jq -se 'length == 1 and .[0].success == true' >/dev/null 2>&1 <<< "${resp%$'\n'*}"; then
+            echo "::error::Cloudflare cache purge did not report success." >&2
+            exit 1
+          fi
+          echo "Cloudflare cache purged (purge_everything)."
+          printf 'purged=true\n' >> "$GITHUB_OUTPUT"
 
       - name: Verify the public deployment generation
         id: public_verify
-        if: steps.install.outputs.installed == 'true' && steps.purge.outcome == 'success'
+        if: steps.install.outputs.installed == 'true' && steps.purge.outputs.purged == 'true' && steps.purge.outcome == 'success'
         env:
           DOMAIN: ${{ inputs.domain }}
           WEBROOT: ${{ inputs.webroot }}

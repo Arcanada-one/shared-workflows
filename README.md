@@ -18,7 +18,7 @@ runner. Atomic install via temp-dir + double `mv` (opcache-safe — no fpm reloa
 needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 
 Pipeline: checkout → live caller main check → disk preflight → optional build →
-source stamps → validate Cloudflare purge inputs → stage → recheck caller main →
+source stamps → stage → recheck caller main →
 atomic install → origin health and exact revision checks →
 Cloudflare cache purge → public generation and revision verification → prune eligible
 archives. A failed step triggers the Ops Bot notification.
@@ -50,18 +50,19 @@ origin with HTTP 200. Configure the origin to serve that file directly.
 deployed domain's CF zone (`purge_everything`) so direct links reflect the deploy
 immediately. Input `cloudflare_purge` (default `required`):
 
-- `required` — a missing `CF_API_TOKEN` or an empty zone lookup fails the job.
-  Forward `secrets.CF_API_TOKEN` with an explicit map or `secrets: inherit`.
-- `optional` — log a skip when the secret is unset or the zone lookup is empty.
+- `required` — missing `CF_API_TOKEN` fails the job. Callers **must** forward
+  `secrets.CF_API_TOKEN` (explicit map or `secrets: inherit`). This closes the
+  failure mode where a green deploy silently skipped purge because the secret
+  was never mapped (shared-workflows#9).
+- `optional` — legacy fail-soft skip when the secret is unset.
 - `off` — skip purge entirely.
 
-Input `cloudflare_zone` defaults to `auto`, which resolves the deployed domain's
-zone before the webroot moves. Set `cloudflare_zone: none` only for a non-Cloudflare
-domain with `optional` or `off` mode. Pairing `none` with `required` fails before
-installation. An allowed skip logs the decision without making a request.
-Grant the token `Zone.Zone:Read` and `Cache Purge:Purge` for the target zone.
-HTTP errors, ambiguous zone results and unsuccessful API responses fail the
-workflow. A failed purge leaves a healthy origin and its predecessor in place
+A domain that is not a CF zone is still skipped with a note (even in `required`
+mode). Grant the token `Zone.Zone:Read` and `Cache Purge:Purge`. A 403 on zone
+lookup means the stored token is dead — rotate it; code cannot invent a live
+credential.
+
+A failed purge leaves a healthy origin and its predecessor in place
 and skips pruning. An origin health failure restores the predecessor from the
 same install. The public check requires HTTP 200 and the unique attempt
 marker at its HTTPS `.well-known` URL, plus HTTP 200 and the exact full SHA at

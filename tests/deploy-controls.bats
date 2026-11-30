@@ -45,21 +45,16 @@ setup_curl_fixture() {
 set -euo pipefail
 while IFS= read -r -d '' entry; do
   case "$entry" in
-    CF_API_TOKEN=*|OPSBOT_KEY=*|OPSBOT_URL=*|cf_token=*|cf_token_json=*|opsbot_key=*|opsbot_url=*|*synthetic-ambient-key*|*synthetic-opsbot-key*|*synthetic-test-token*|*https://example.com/events*)
+    CF_API_TOKEN=*|OPSBOT_KEY=*|OPSBOT_URL=*|cf_token=*|opsbot_key=*|opsbot_url=*|*synthetic-ambient-key*|*synthetic-opsbot-key*|*synthetic-test-token*|*https://example.com/events*)
       echo 'credential inherited by a child' >&2
       exit 65 ;;
   esac
 done </proc/self/environ
 [[ "$*" != *synthetic-opsbot-key* && "$*" != *synthetic-test-token* && "$*" != *https://example.com/events* ]]
-tool="${0##*/}"
-printf '%s child environment clean\n' "$tool" >> "$CHILD_CAPTURE"
-if [[ "$tool" == bash ]]; then
-  exec /bin/bash "$@"
-fi
+printf '%s\n' 'jq child environment clean' >> "$CHILD_CAPTURE"
 exec "$REAL_JQ" "$@"
 STUB
   chmod +x "$CURL_BIN/jq"
-  cp "$CURL_BIN/jq" "$CURL_BIN/bash"
 
   cat > "$CURL_BIN/curl" <<'EOF'
 #!/bin/bash
@@ -126,23 +121,11 @@ if [[ "$*" == *"/purge_cache"* ]]; then
   exit 0
 fi
 
-[[ "$*" == *"--get --data-urlencode name=example.com https://api.cloudflare.com/client/v4/zones"* ]]
+[[ "$*" == *"https://api.cloudflare.com/client/v4/zones?name=example.com"* ]]
 printf '%s\n' lookup >> "$CURL_LOG"
 case "$CURL_SCENARIO" in
   empty-zone)
     printf '%s\n' '{"success":true,"result":[]}'
-    ;;
-  multiple-zones)
-    printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"},{"id":"fedcba9876543210fedcba9876543210"}]}'
-    ;;
-  malformed-zone)
-    printf '%s\n' '{"success":true,"result":['
-    ;;
-  wrong-zone-type)
-    printf '%s\n' '{"success":true,"result":{"id":"0123456789abcdef0123456789abcdef"}}'
-    ;;
-  lookup-transport-error)
-    exit 28
     ;;
   auth-error)
     if [[ "$*" == *"-fsS"* ]]; then
@@ -152,9 +135,9 @@ case "$CURL_SCENARIO" in
     printf '%s\n' '{"success":false,"errors":[{"message":"SENSITIVE_LOOKUP_HTTP_BODY"}]}'
     ;;
   api-error)
-    printf '%s\n' '{"success":false,"errors":[{"code":10000,"message":"SENSITIVE_LOOKUP_API_BODY","success":true}]}'
+    printf '%s\n' '{"success":false,"errors":[{"code":10000,"message":"SENSITIVE_LOOKUP_API_BODY"}]}'
     ;;
-  purge-http-error|purge-api-error|purge-redirect|lookup-redirect)
+  purge-http-error|purge-api-error|purge-redirect)
     printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'
     ;;
   noncompact-success)
@@ -170,43 +153,26 @@ case "$CURL_SCENARIO" in
     exit 64
     ;;
 esac
-if [[ "$CURL_SCENARIO" == lookup-redirect ]]; then
-  printf '\n302'
-else
-  printf '\n200'
-fi
 EOF
   chmod +x "$CURL_BIN/curl"
 }
 
 setup_cloudflare_fixture() {
-  CF_WORK="$BATS_TEST_TMPDIR/checkout"
-  mkdir -p "$CF_WORK/.shared-workflows/scripts"
-  cp "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" "$CF_WORK/.shared-workflows/scripts/"
-  extract_curl_step "Validate Cloudflare purge inputs" "$CF_WORK/lookup.sh" CF_API_TOKEN || return 1
-  extract_curl_step "Cloudflare cache purge " "$CF_WORK/purge.sh" CF_API_TOKEN || return 1
+  CF_SCRIPT="$BATS_TEST_TMPDIR/cloudflare-purge.sh"
+  CF_OUTPUT="$BATS_TEST_TMPDIR/purge-output"
+  extract_curl_step "Cloudflare cache purge " "$CF_SCRIPT" CF_API_TOKEN || return 1
   setup_curl_fixture
 }
 
 run_cloudflare_step() {
-  local token="${4-synthetic-test-token}"
+  local token="${3-synthetic-test-token}"
   local mode="${2:-required}"
   run env -i DOMAIN=example.com CF_API_TOKEN="$token" OPSBOT_KEY=synthetic-ambient-key \
-    cf_token=synthetic-ambient-key cf_token_json=synthetic-ambient-key opsbot_key=synthetic-ambient-key \
-    CLOUDFLARE_PURGE_MODE="$mode" CLOUDFLARE_ZONE="${3:-auto}" \
+    cf_token=synthetic-ambient-key opsbot_key=synthetic-ambient-key \
+    CLOUDFLARE_PURGE_MODE="$mode" \
     CURL_SCENARIO="$1" CURL_LOG="$CURL_LOG" CURL_CAPTURE="$CURL_CAPTURE" PATH="$CURL_BIN:$PATH" \
     CHILD_CAPTURE="$CHILD_CAPTURE" REAL_JQ="$REAL_JQ" \
-    GITHUB_OUTPUT="$CF_WORK/lookup-output" /bin/bash -c '
-      set -e
-      cd "$1"
-      /bin/bash -ax lookup.sh
-      if [ -s "$GITHUB_OUTPUT" ]; then
-        IFS= read -r line < "$GITHUB_OUTPUT"
-        CLOUDFLARE_ZONE_ID="${line#zone=}" /bin/bash -ax purge.sh
-      elif [ "$CLOUDFLARE_PURGE_MODE" = required ]; then
-        exit 90
-      fi
-    ' _ "$CF_WORK"
+    GITHUB_OUTPUT="$CF_OUTPUT" /bin/bash -ax "$CF_SCRIPT"
 }
 
 assert_cloudflare_outputs_redacted() {
@@ -232,7 +198,7 @@ assert_curl_entry_redacted() {
   [ "$(grep -cFx 'curl entry' "$CURL_CAPTURE")" -eq "$1" ] &&
     [ "$(grep -cFx 'argv --config' "$CURL_CAPTURE")" -eq "$1" ] &&
     [ "$(grep -c '^env PATH=' "$CURL_CAPTURE")" -eq "$1" ] &&
-    ! grep -Eq 'synthetic-(test-token|opsbot-key|ambient-key)|https://example.com/events|^env (CF_API_TOKEN|OPSBOT_KEY|OPSBOT_URL|cf_token|cf_token_json|opsbot_key|opsbot_url)=' "$CURL_CAPTURE"
+    ! grep -Eq 'synthetic-(test-token|opsbot-key|ambient-key)|https://example.com/events|^env (CF_API_TOKEN|OPSBOT_KEY|OPSBOT_URL|cf_token|opsbot_key|opsbot_url)=' "$CURL_CAPTURE"
 }
 
 @test "generated shell bodies contain no credential expressions" {
@@ -301,14 +267,13 @@ assert_curl_entry_redacted() {
   [ "$status" -eq 3 ] && [ -d "$parent/site" ]
 }
 
-@test "workflow checks purge inputs before install and verifies publicly before pruning" {
+@test "workflow verifies origin before purge and public revision before pruning" {
   workflow="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
   disk_line="$(grep -n 'Check disk capacity before build' "$workflow" | cut -d: -f1)"
   freshness_line="$(grep -n 'Check caller main before deployment authorization' "$workflow" | cut -d: -f1)"
   build_line="$(grep -n 'Optional build step' "$workflow" | cut -d: -f1)"
   health_line="$(grep -n 'Health check with rollback' "$workflow" | cut -d: -f1)"
   prune_line="$(grep -n 'Prune old webroot generations' "$workflow" | cut -d: -f1)"
-  preflight_line="$(grep -n 'Validate Cloudflare purge inputs' "$workflow" | cut -d: -f1)"
   install_line="$(grep -n -- '- name: Atomic install' "$workflow" | cut -d: -f1)"
   purge_line="$(grep -n -- '- name: Cloudflare cache purge' "$workflow" | cut -d: -f1)"
   public_line="$(grep -n -- '- name: Verify the public deployment generation' "$workflow" | cut -d: -f1)"
@@ -317,13 +282,12 @@ assert_curl_entry_redacted() {
     && [ -n "$prune_line" ] \
     && [ "$disk_line" -lt "$build_line" ] \
     && [ "$freshness_line" -lt "$disk_line" ] \
-    && [ "$preflight_line" -lt "$install_line" ] \
     && [ "$install_line" -lt "$health_line" ] \
     && [ "$health_line" -lt "$purge_line" ] \
     && [ "$purge_line" -lt "$public_line" ] \
     && [ "$public_line" -lt "$prune_line" ] \
     && [ "$prune_line" -lt "$notify_line" ] \
-    && grep -qF "if: steps.install.outputs.installed == 'true' && steps.purge.outcome == 'success'" "$workflow" \
+    && grep -qF "if: steps.install.outputs.installed == 'true' && steps.purge.outputs.purged == 'true' && steps.purge.outcome == 'success'" "$workflow" \
     && grep -qF "if: steps.public_verify.outcome == 'success'" "$workflow" \
     && grep -qF 'if: failure()' "$workflow"
 }
@@ -383,81 +347,26 @@ assert_curl_entry_redacted() {
     && grep -A1 '^permissions:$' "$janitor" | grep -qF 'contents: read'
 }
 
-@test "Cloudflare empty zone lookup fails required mode without purging" {
+@test "Cloudflare empty zone lookup skips purge successfully with an explicit note" {
   setup_cloudflare_fixture
   run_cloudflare_step empty-zone
   assert_cloudflare_outputs_redacted \
-    && [ "$status" -ne 0 ] \
-    && [[ "$output" == *"no zone in required mode"* ]] \
-    && [ "$(cat "$CURL_LOG")" = lookup ]
-}
-
-@test "Cloudflare required with explicit none fails before any request" {
-  setup_cloudflare_fixture
-  run_cloudflare_step empty-zone required none ""
-  [ "$status" -eq 1 ] \
-    && [[ "$output" == *"incompatible with cloudflare_purge=required"* ]] \
-    && [ ! -e "$CURL_LOG" ]
-}
-
-@test "Cloudflare optional with explicit none skips without a request" {
-  setup_cloudflare_fixture
-  run_cloudflare_step empty-zone optional none ""
-  [ "$status" -eq 0 ] \
-    && [[ "$output" == *"skipped by configuration"* ]] \
-    && [ ! -e "$CURL_LOG" ]
-}
-
-@test "Cloudflare empty zone lookup still skips in optional mode" {
-  setup_cloudflare_fixture
-  run_cloudflare_step empty-zone optional
-  assert_cloudflare_outputs_redacted \
     && [ "$status" -eq 0 ] \
-    && [[ "$output" == *"skipping optional purge"* ]] \
-    && [ "$(cat "$CURL_LOG")" = lookup ]
-}
-
-@test "Cloudflare ambiguous zone lookup fails without purging" {
-  setup_cloudflare_fixture
-  run_cloudflare_step multiple-zones
-  assert_cloudflare_outputs_redacted \
-    && [ "$status" -ne 0 ] \
-    && [[ "$output" == *"unambiguous zone result"* ]] \
-    && [ "$(cat "$CURL_LOG")" = lookup ]
-}
-
-@test "Cloudflare rejects malformed and incorrectly shaped zone results without purging" {
-  setup_cloudflare_fixture
-  for scenario in malformed-zone wrong-zone-type; do
-    run_cloudflare_step "$scenario"
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"unambiguous zone result"* ]]
-    [ ! -s "$CF_WORK/lookup-output" ]
-    [ "$(cat "$CURL_LOG")" = lookup ]
-    : > "$CURL_LOG"
-  done
-}
-
-@test "Cloudflare gives a clear lookup diagnostic even when transport exits silently" {
-  setup_cloudflare_fixture
-  run_cloudflare_step lookup-transport-error
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Cloudflare zone lookup request failed."* ]]
-  [ ! -s "$CF_WORK/lookup-output" ]
-  [ "$(cat "$CURL_LOG")" = lookup ]
+    && [[ "$output" == *"NOTE: example.com is not a Cloudflare zone — skipping purge."* ]] \
+    && [ "$(wc -l < "$CURL_LOG")" -eq 1 ]
 }
 
 @test "Cloudflare off mode skips without contacting the API" {
   setup_cloudflare_fixture
-  run_cloudflare_step lookup-transport-error off
+  run_cloudflare_step empty-zone off
   [ "$status" -eq 0 ]
-  [[ "$output" == *"skipped by configuration"* ]]
+  [[ "$output" == *"cloudflare_purge=off"* ]]
   [ ! -e "$CURL_LOG" ]
 }
 
 @test "Cloudflare rejects an invalid token before making a request" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone required auto $'synthetic-test-token\ninvalid'
+  run_cloudflare_step empty-zone required $'synthetic-test-token\ninvalid'
   [ "$status" -ne 0 ] \
     && [[ "$output" == *"CF_API_TOKEN has an invalid format"* ]] \
     && [[ "$output" != *"synthetic-test-token"* ]] \
@@ -510,13 +419,13 @@ assert_curl_entry_redacted() {
     && [[ "$output" == *"Cloudflare cache purged (purge_everything)."* ]] \
     && [ "$(wc -l < "$CURL_LOG")" -eq 2 ] \
     && assert_curl_entry_redacted 2 \
-    && [ "$(grep -cFx 'bash child environment clean' "$CHILD_CAPTURE")" -eq 2 ] \
-    && [ "$(grep -cFx 'jq child environment clean' "$CHILD_CAPTURE")" -ge 2 ]
+    && [ "$(grep -cFx 'jq child environment clean' "$CHILD_CAPTURE")" -eq 1 ] \
+    && [ "$(cat "$CF_OUTPUT")" = purged=true ]
 }
 
 @test "Cloudflare required mode fails closed when CF_API_TOKEN is unset (issue #9)" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone required auto ""
+  run_cloudflare_step empty-zone required ""
   [ "$status" -ne 0 ] \
     && [[ "$output" == *"CF_API_TOKEN"* ]] \
     && [[ "$output" == *"required"* ]] \
@@ -525,9 +434,9 @@ assert_curl_entry_redacted() {
 
 @test "Cloudflare optional mode still skips when CF_API_TOKEN is unset" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone optional auto ""
+  run_cloudflare_step empty-zone optional ""
   [ "$status" -eq 0 ] \
-    && [[ "$output" == *"skipping optional Cloudflare cache purge"* ]] \
+    && [[ "$output" == *"skipping Cloudflare cache purge"* ]] \
     && [ ! -e "$CURL_LOG" ]
 }
 
@@ -570,14 +479,10 @@ assert_curl_entry_redacted() {
     && assert_curl_entry_redacted 1
 }
 
-@test "Cloudflare refuses a redirect status at either API boundary" {
+@test "Cloudflare refuses a purge redirect without following it" {
   setup_cloudflare_fixture
-  run_cloudflare_step lookup-redirect
-  [ "$status" -eq 1 ] && [ "$(cat "$CURL_LOG")" = lookup ]
-  : > "$CURL_LOG"
-  : > "$CURL_CAPTURE"
   run_cloudflare_step purge-redirect
-  [ "$status" -eq 1 ] && [ "$(cat "$CURL_LOG")" = $'lookup\npurge' ]
+  [ "$status" -eq 1 ] && [ "$(cat "$CURL_LOG")" = $'lookup\npurge' ] && [ ! -s "$CF_OUTPUT" ]
 }
 
 @test "pruning preserves this install's predecessor even when it is oldest" {

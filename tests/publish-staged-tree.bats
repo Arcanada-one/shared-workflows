@@ -236,6 +236,12 @@ stub_public_readback() {
   cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$*" == *"https://api.cloudflare.com/client/v4/zones?name=example.com"* ]]; then
+  IFS= read -r config
+  [[ "$config" == 'header = "Authorization: Bearer synthetic-purge-failure"' ]]
+  printf '%s' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'
+  exit 0
+fi
 if [[ "$*" == *"/purge_cache"* ]]; then
   IFS= read -r config
   [[ "$config" == 'header = "Authorization: Bearer synthetic-purge-failure"' ]]
@@ -263,6 +269,18 @@ verify_attempt() {
       "$generation" "$beacon" "$predecessor" "$RELEASE_SHA"
 }
 
+run_failed_purge() {
+  local step="$BATS_TEST_TMPDIR/purge-step.sh"
+  awk '
+    /^      - name: Cloudflare cache purge / { in_step = 1; next }
+    in_step && /^        run: \|$/ { in_run = 1; next }
+    in_run && /^      - name:/ { exit }
+    in_run { sub(/^          /, ""); print }
+  ' "$WORKFLOW" > "$step"
+  run env DOMAIN=example.com CF_API_TOKEN=synthetic-purge-failure CLOUDFLARE_PURGE_MODE=required \
+    GITHUB_OUTPUT="$BATS_TEST_TMPDIR/purge-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$step"
+}
+
 @test "a later prune preserves the last verified origin across a failed purge" {
   stub_public_readback
   printf verified-site > "$WORK/index.html"
@@ -281,9 +299,7 @@ verify_attempt() {
   read_attempt
   unverified="$generation"
   protected="$predecessor"
-  run env DOMAIN=example.com CLOUDFLARE_ZONE_ID=0123456789abcdef0123456789abcdef \
-    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" purge \
-    <<<'"synthetic-purge-failure"'
+  run_failed_purge
   [ "$status" -eq 1 ]
   [[ "$output" == *"purge did not report success"* ]]
   [ "$(cat "$WWW/site/index.html")" = purge-failed-site ]
@@ -378,9 +394,7 @@ assert_first_generation_quarantined() {
 @test "purge API failure keeps a healthy first installation live" {
   install_without_predecessor
   stub_public_readback
-  run env DOMAIN=example.com CLOUDFLARE_ZONE_ID=0123456789abcdef0123456789abcdef \
-    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" purge \
-    <<<'"synthetic-purge-failure"'
+  run_failed_purge
   [ "$status" -eq 1 ]
   [[ "$output" == *"purge did not report success"* ]]
   [ "$(cat "$WWW/site/index.html")" = new-site ]
