@@ -284,6 +284,7 @@ jobs:
         run: |
           set +x
           set -euo pipefail
+          unset CF_API_TOKEN OPSBOT_KEY cf_token opsbot_key
           mode="${CLOUDFLARE_PURGE_MODE:-required}"
           zone_mode="${CLOUDFLARE_ZONE:-auto}"
           case "$mode" in
@@ -311,7 +312,6 @@ jobs:
 
           # JSON escapes newlines in the quoted heredoc. Validate the token
           # alphabet before writing the curl config.
-          unset cf_token
           if ! cf_token="$(jq -ser 'select(length == 1) | .[0] | strings | select(test("\\A[A-Za-z0-9_-]*\\z"))' 2>/dev/null <<'CLOUDFLARE_TOKEN_JSON'
           ${{ inputs.cloudflare_zone != 'none' && inputs.cloudflare_purge != 'off' && toJSON(secrets.CF_API_TOKEN) || '""' }}
           CLOUDFLARE_TOKEN_JSON
@@ -371,15 +371,26 @@ jobs:
         if: failure()
         env:
           OPSBOT_URL: ${{ secrets.OPSBOT_URL }}
-          OPSBOT_KEY: ${{ secrets.OPSBOT_KEY }}
+          DOMAIN: ${{ inputs.domain }}
         run: |
+          set +x
           set -euo pipefail
-          if [ -z "${OPSBOT_URL:-}" ] || [ -z "${OPSBOT_KEY:-}" ]; then
+          unset CF_API_TOKEN OPSBOT_KEY cf_token opsbot_key
+          if ! opsbot_key="$(jq -ser 'select(length == 1) | .[0] | strings | select(test("\\A([A-Za-z0-9._~+/-]+=*)?\\z"))' 2>/dev/null <<'OPSBOT_KEY_JSON'
+          ${{ toJSON(secrets.OPSBOT_KEY) }}
+          OPSBOT_KEY_JSON
+          )"; then
+            echo "Ops Bot notification skipped because the key could not be read (non-fatal)"
+            exit 0
+          fi
+          if [ -z "${OPSBOT_URL:-}" ] || [ -z "$opsbot_key" ]; then
             echo "Ops Bot secrets not set on this runner — skipping notification"
             exit 0
           fi
-          curl -fsS -X POST "${OPSBOT_URL}" \
-            -H "Authorization: Bearer ${OPSBOT_KEY}" \
+          curl --disable --config - -fsS -X POST \
             -H 'Content-Type: application/json' \
-            -d "{\"category\":\"fatal\",\"agent\":\"deploy-static-site\",\"body\":\"deploy ${{ inputs.domain }} failed (run ${GITHUB_RUN_ID})\"}" \
+            --data "$(jq -cn --arg body "deploy $DOMAIN failed (run $GITHUB_RUN_ID)" \
+              '{category:"fatal",agent:"deploy-static-site",body:$body}')" \
+            -- "$OPSBOT_URL" \
+            < <(printf 'header = "Authorization: Bearer %s"\n' "$opsbot_key") >/dev/null \
             || echo "Ops Bot notification failed (non-fatal)"

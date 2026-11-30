@@ -18,32 +18,62 @@ setup() {
   printf ref > "$BATS_TEST_TMPDIR/source/.git/HEAD"
 }
 
-setup_cloudflare_fixture() {
-  WORKFLOW="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
-  CF_SCRIPT="$BATS_TEST_TMPDIR/cloudflare-purge.sh"
-  CF_TEMPLATE="$BATS_TEST_TMPDIR/cloudflare-purge.template"
-  CF_BIN="$BATS_TEST_TMPDIR/bin"
-  CURL_LOG="$BATS_TEST_TMPDIR/curl.log"
-  mkdir -p "$CF_BIN"
-
-  awk '
-    /^      - name: Cloudflare cache purge / { in_step = 1; next }
+extract_curl_step() {
+  local workflow="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
+  awk -v step="$1" '
+    index($0, "      - name: " step) == 1 { in_step = 1; next }
     in_step && /^        run: \|$/ { in_run = 1; next }
-    in_step && !in_run && /^[[:space:]]*CF_API_TOKEN:/ { exported_token = 1 }
+    in_step && !in_run && /^[[:space:]]*(CF_API_TOKEN|OPSBOT_KEY):/ { exported_token = 1 }
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
     END { if (!in_run || exported_token) exit 1 }
-  ' "$WORKFLOW" > "$CF_TEMPLATE" || return 1
+  ' "$workflow" > "$2"
+}
 
-  cat > "$CF_BIN/curl" <<'EOF'
+render_curl_step() {
+  CURL_FIXTURE_JSON="$4" awk -v key="$3" '
+    $0 ~ ("toJSON\\(secrets\\." key "\\)") {
+      print ENVIRON["CURL_FIXTURE_JSON"]; substitutions++; next
+    }
+    { print }
+    END { if (substitutions != 1) exit 1 }
+  ' "$1" > "$2"
+}
+
+setup_curl_fixture() {
+  CURL_BIN="$BATS_TEST_TMPDIR/bin"
+  CURL_LOG="$BATS_TEST_TMPDIR/curl.log"
+  CURL_CAPTURE="$BATS_TEST_TMPDIR/curl-entry.log"
+  mkdir -p "$CURL_BIN"
+
+  cat > "$CURL_BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ ${CF_API_TOKEN+x} || ${cf_token+x} || "$*" == *synthetic-test-token* ||
-      "$1 $2 $3" != "--disable --config -" ]] ||
+{
+  printf '%s\n' 'curl entry'
+  printf 'argv %s\n' "$@"
+  env | sed 's/^/env /'
+} >> "$CURL_CAPTURE"
+token=synthetic-test-token
+if [[ "$CURL_SCENARIO" == opsbot-* ]]; then
+  token=synthetic-opsbot-key
+fi
+if [[ ${CF_API_TOKEN+x} || ${OPSBOT_KEY+x} || ${cf_token+x} || ${opsbot_key+x} ||
+      "$*" == *"$token"* || "$1 $2 $3" != "--disable --config -" ]] ||
    ! IFS= read -r config ||
-   [[ "$config" != 'header = "Authorization: Bearer synthetic-test-token"' ]]; then
+   [[ "$config" != "header = \"Authorization: Bearer $token\"" ]]; then
   printf '%s\n' "unexpected credential transport" >> "$CURL_LOG"
   exit 65
+fi
+if [[ "$CURL_SCENARIO" == opsbot-* ]]; then
+  [[ "$*" == *"-X POST"* && "$*" == *"https://example.com/events"* &&
+     "$*" == *'"body":"deploy example.com failed (run 12345)"'* ]]
+  printf '%s\n' notify >> "$CURL_LOG"
+  if [[ "$CURL_SCENARIO" == opsbot-error ]]; then
+    exit 22
+  fi
+  printf '%s\n' synthetic-notifier-response
+  exit 0
 fi
 if [[ "$*" == *"/purge_cache"* ]]; then
   [[ "$*" == *"zones/0123456789abcdef0123456789abcdef/purge_cache"* ]]
@@ -106,7 +136,14 @@ case "$CURL_SCENARIO" in
     ;;
 esac
 EOF
-  chmod +x "$CF_BIN/curl"
+  chmod +x "$CURL_BIN/curl"
+}
+
+setup_cloudflare_fixture() {
+  CF_SCRIPT="$BATS_TEST_TMPDIR/cloudflare-purge.sh"
+  CF_TEMPLATE="$BATS_TEST_TMPDIR/cloudflare-purge.template"
+  extract_curl_step "Cloudflare cache purge " "$CF_TEMPLATE" || return 1
+  setup_curl_fixture
 }
 
 run_cloudflare_step() {
@@ -114,24 +151,49 @@ run_cloudflare_step() {
   if [ "$#" -ge 4 ]; then
     token_json="$4"
   fi
-  CF_FIXTURE_JSON="$token_json" awk '
-    /toJSON\(secrets\.CF_API_TOKEN\)/ { print ENVIRON["CF_FIXTURE_JSON"]; substitutions++; next }
-    { print }
-    END { if (substitutions != 1) exit 1 }
-  ' "$CF_TEMPLATE" > "$CF_SCRIPT" || return 1
-  run env -u CF_API_TOKEN -u cf_token \
+  render_curl_step "$CF_TEMPLATE" "$CF_SCRIPT" CF_API_TOKEN "$token_json" || return 1
+  run env -i \
     DOMAIN=example.com \
+    CF_API_TOKEN=synthetic-ambient-key \
+    OPSBOT_KEY=synthetic-ambient-key \
     CLOUDFLARE_PURGE_MODE="${2:-required}" \
     CLOUDFLARE_ZONE="${3:-auto}" \
     CURL_SCENARIO="$1" \
     CURL_LOG="$CURL_LOG" \
-    PATH="$CF_BIN:$PATH" \
+    CURL_CAPTURE="$CURL_CAPTURE" \
+    PATH="$CURL_BIN:$PATH" \
     bash "$CF_SCRIPT"
 }
 
 assert_cloudflare_outputs_redacted() {
   [[ "$output" != *"synthetic-test-token"* ]] \
     && ! grep -qF "synthetic-test-token" "$CURL_LOG"
+}
+
+run_opsbot_step() {
+  local template="$BATS_TEST_TMPDIR/opsbot.template"
+  local script="$BATS_TEST_TMPDIR/opsbot.sh"
+  setup_curl_fixture
+  extract_curl_step "Notify Ops Bot on failure" "$template" || return 1
+  render_curl_step "$template" "$script" OPSBOT_KEY "$2" || return 1
+  run env -i \
+    DOMAIN=example.com \
+    GITHUB_RUN_ID=12345 \
+    CF_API_TOKEN=synthetic-ambient-key \
+    OPSBOT_KEY=synthetic-ambient-key \
+    OPSBOT_URL=https://example.com/events \
+    CURL_SCENARIO="$1" \
+    CURL_LOG="$CURL_LOG" \
+    CURL_CAPTURE="$CURL_CAPTURE" \
+    PATH="$CURL_BIN:$PATH" \
+    bash "$script"
+}
+
+assert_curl_entry_redacted() {
+  [ "$(grep -cFx 'curl entry' "$CURL_CAPTURE")" -eq "$1" ] &&
+    [ "$(grep -cFx 'argv --config' "$CURL_CAPTURE")" -eq "$1" ] &&
+    [ "$(grep -c '^env PATH=' "$CURL_CAPTURE")" -eq "$1" ] &&
+    ! grep -Eq 'synthetic-(test-token|opsbot-key|ambient-key)|^env (CF_API_TOKEN|OPSBOT_KEY|cf_token|opsbot_key)=' "$CURL_CAPTURE"
 }
 
 @test "publish sync excludes dependencies and caches but retains build output" {
@@ -346,7 +408,8 @@ assert_cloudflare_outputs_redacted() {
   assert_cloudflare_outputs_redacted \
     && [ "$status" -eq 0 ] \
     && [[ "$output" == *"Cloudflare cache purged (purge_everything)."* ]] \
-    && [ "$(wc -l < "$CURL_LOG")" -eq 2 ]
+    && [ "$(wc -l < "$CURL_LOG")" -eq 2 ] \
+    && assert_curl_entry_redacted 2
 }
 
 @test "Cloudflare required mode fails closed when CF_API_TOKEN is unset (issue #9)" {
@@ -364,4 +427,26 @@ assert_cloudflare_outputs_redacted() {
   [ "$status" -eq 0 ] \
     && [[ "$output" == *"skipping optional Cloudflare cache purge"* ]] \
     && [ ! -e "$CURL_LOG" ]
+}
+
+@test "Ops Bot sends its key only by curl config stdin" {
+  run_opsbot_step opsbot-success '"synthetic-opsbot-key"'
+  [ "$status" -eq 0 ] \
+    && [ "$(cat "$CURL_LOG")" = notify ] \
+    && [ -z "$output" ] \
+    && assert_curl_entry_redacted 1
+}
+
+@test "Ops Bot calls curl zero times without a key" {
+  run_opsbot_step opsbot-success '""'
+  [ "$status" -eq 0 ] \
+    && [[ "$output" == *"skipping notification"* ]] \
+    && [ ! -e "$CURL_CAPTURE" ]
+}
+
+@test "Ops Bot request failure remains non-fatal" {
+  run_opsbot_step opsbot-error '"synthetic-opsbot-key"'
+  [ "$status" -eq 0 ] \
+    && [[ "$output" == *"notification failed (non-fatal)"* ]] \
+    && assert_curl_entry_redacted 1
 }
