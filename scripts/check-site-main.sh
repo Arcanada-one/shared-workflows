@@ -2,6 +2,15 @@
 set +ax
 set -euo pipefail
 
+case "${GITHUB_EVENT_NAME:-}" in
+  push|workflow_dispatch) ;;
+  *) echo "::error::Unsupported site deployment event." >&2; exit 1 ;;
+esac
+if [[ "${GITHUB_REF:-}" != refs/heads/main && "$GITHUB_EVENT_NAME" == push ]]; then
+  echo "Skipping site deployment from a non-main push." >&2
+  printf 'false\n'
+  exit 0
+fi
 if [[ "${GITHUB_REF:-}" != refs/heads/main ||
       ! "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ||
       ! "${GITHUB_REPOSITORY:-}" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+$ ||
@@ -24,6 +33,10 @@ if ! status="$(curl --disable --config - --proto '=https' --max-redirs 0 -fsS \
   "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/git/ref/heads/main" \
   < <(printf 'header = "Authorization: Bearer %s"\n' "$api_token"))" || [[ "$status" != 200 ]]; then
   echo "::error::Could not read the live caller main ref." >&2
+  exit 1
+fi
+if ! cmp -s -- "$response" <(LC_ALL=C tr -d '\000' < "$response"); then
+  echo "::error::GitHub returned an invalid caller main ref." >&2
   exit 1
 fi
 if ! tip="$(jq -ser 'select(length == 1) | .[0]

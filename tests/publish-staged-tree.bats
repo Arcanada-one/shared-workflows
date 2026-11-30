@@ -50,7 +50,8 @@ teardown() {
 
 install_step() {
   : > "$BATS_TEST_TMPDIR/install-output"
-  run env WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+  printf '%s\n' "$RELEASE_SHA" > "$WORK/SOURCE_COMMIT"
+  run env RELEASE_SHA="$RELEASE_SHA" WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
     CALLER_MAIN_TOKEN_JSON='"synthetic_install_token"' caller_main_token_json=synthetic_ambient \
     /bin/bash -c 'cd "$1" && /bin/bash -ax "$2"' _ "$WORK" "$STEP"
 }
@@ -236,16 +237,25 @@ stub_public_readback() {
   cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "$*" == *"https://api.cloudflare.com/client/v4/zones?name=example.com"* ]]; then
-  IFS= read -r config
-  [[ "$config" == 'header = "Authorization: Bearer synthetic-purge-failure"' ]]
-  printf '%s' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'
-  exit 0
-fi
 if [[ "$*" == *"/purge_cache"* ]]; then
   IFS= read -r config
   [[ "$config" == 'header = "Authorization: Bearer synthetic-purge-failure"' ]]
   printf '{"success":false}\n200'
+  exit 0
+fi
+if [[ "$*" == *--resolve* ]]; then
+  [[ "$*" == *"--noproxy *"* ]]
+  if [[ "${*: -1}" == */SOURCE_COMMIT ]]; then
+    while [[ "$1" != -o ]]; do shift; done
+    if [[ -v RESTORED_SHA ]]; then
+      printf '%s\n' "$RESTORED_SHA" > "$2"
+    else
+      cat "$FIXTURE_WEBROOT/SOURCE_COMMIT" > "$2"
+    fi
+    printf 200
+  else
+    printf '200\n'
+  fi
   exit 0
 fi
 [[ "$1" == --disable && "$2" == --no-location && "$3 $4" == "--proto =https" ]]
@@ -256,7 +266,10 @@ if [[ "${*: -1}" == "https://example.com/SOURCE_COMMIT" ]]; then
   exit 0
 fi
 [[ "${*: -1}" == "https://example.com/.well-known/shared-deploy-$EXPECTED.txt" ]]
-printf '%s\n%s' "$PUBLIC_BODY" "$PUBLIC_STATUS"
+while [[ "$1" != --output ]]; do shift; done
+printf '%s' "$PUBLIC_BODY" > "$2"
+if [[ "${PUBLIC_NUL:-false}" == true ]]; then printf '\0' >> "$2"; fi
+printf '%s' "$PUBLIC_STATUS"
 STUB
   chmod +x "$BATS_TEST_TMPDIR/bin/curl"
 }
@@ -264,21 +277,10 @@ STUB
 verify_attempt() {
   run env WEBROOT_PARENT="$WWW" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
     EXPECTED="$generation-$beacon" PUBLIC_BODY="$1" PUBLIC_STATUS="${2:-200}" \
+    FIXTURE_WEBROOT="$WWW/site" \
     PUBLIC_REVISION_BODY="${3-$RELEASE_SHA$'\n'}" PUBLIC_REVISION_STATUS="${4:-200}" \
     bash "$BATS_TEST_DIRNAME/../scripts/verify-webroot-generation.sh" example.com site \
-      "$generation" "$beacon" "$predecessor" "$RELEASE_SHA"
-}
-
-run_failed_purge() {
-  local step="$BATS_TEST_TMPDIR/purge-step.sh"
-  awk '
-    /^      - name: Cloudflare cache purge / { in_step = 1; next }
-    in_step && /^        run: \|$/ { in_run = 1; next }
-    in_run && /^      - name:/ { exit }
-    in_run { sub(/^          /, ""); print }
-  ' "$WORKFLOW" > "$step"
-  run env DOMAIN=example.com CF_API_TOKEN=synthetic-purge-failure CLOUDFLARE_PURGE_MODE=required \
-    GITHUB_OUTPUT="$BATS_TEST_TMPDIR/purge-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$step"
+      "$generation" "$beacon" "$predecessor" "$RELEASE_SHA" http
 }
 
 @test "a later prune preserves the last verified origin across a failed purge" {
@@ -299,7 +301,9 @@ run_failed_purge() {
   read_attempt
   unverified="$generation"
   protected="$predecessor"
-  run_failed_purge
+  run env DOMAIN=example.com CLOUDFLARE_ZONE_ID=0123456789abcdef0123456789abcdef \
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" purge \
+    <<<'"synthetic-purge-failure"'
   [ "$status" -eq 1 ]
   [[ "$output" == *"purge did not report success"* ]]
   [ "$(cat "$WWW/site/index.html")" = purge-failed-site ]
@@ -394,10 +398,123 @@ assert_first_generation_quarantined() {
 @test "purge API failure keeps a healthy first installation live" {
   install_without_predecessor
   stub_public_readback
-  run_failed_purge
+  run env DOMAIN=example.com CLOUDFLARE_ZONE_ID=0123456789abcdef0123456789abcdef \
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" purge \
+    <<<'"synthetic-purge-failure"'
   [ "$status" -eq 1 ]
   [[ "$output" == *"purge did not report success"* ]]
   [ "$(cat "$WWW/site/index.html")" = new-site ]
   [ ! -e "$WWW/site.broken.g$generation" ]
   [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
+}
+
+
+@test "four releases preserve both unresolved predecessors after two purge failures" {
+  stub_public_readback
+  printf first-verified > "$WORK/index.html"
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  verify_attempt "$generation-$beacon"
+  [ "$status" -eq 0 ]
+
+  for version in 2 3; do
+    printf -v RELEASE_SHA '%040d' "$version"
+    printf 'release-%s' "$version" > "$WORK/index.html"
+    install_step
+    [ "$status" -eq 0 ]
+    read_attempt
+    if [[ "$version" == 2 ]]; then
+      original="$predecessor"
+      unresolved="$generation"
+    else
+      second="$predecessor"
+    fi
+    run env DOMAIN=example.com CLOUDFLARE_ZONE_ID=0123456789abcdef0123456789abcdef \
+      PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" purge \
+      <<<'"synthetic-purge-failure"'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"purge did not report success"* ]]
+    [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
+  done
+  [ "$(cat "$original/index.html")" = first-verified ]
+
+  printf -v RELEASE_SHA '%040d' 4
+  printf fourth-verified > "$WORK/index.html"
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  verify_attempt "$generation-$beacon"
+  [ "$status" -eq 0 ]
+  [ ! -e "$WWW/.site.deploy-generations/$unresolved/verified" ]
+  run env WEBROOT_PARENT="$WWW" PRESERVE_GENERATION="$predecessor" \
+    bash "$BATS_TEST_DIRNAME/../scripts/prune-webroot-generations.sh" site
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WWW/site/index.html")" = fourth-verified ]
+  [ "$(cat "$original/index.html")" = first-verified ]
+  [ "$(cat "$second/index.html")" = release-2 ]
+}
+
+
+@test "missing local attempt marker still restores the owned predecessor" {
+  stub_public_readback
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  rm -- "$WWW/site/.well-known/shared-deploy-$generation-$beacon.txt"
+  verify_attempt "$generation-$beacon"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$WWW/site/index.html")" = old-site ]
+  [[ "$output" == *"Restored legacy origin responded successfully"* ]]
+}
+
+@test "a superseded verifier cannot roll back a different live directory" {
+  stub_public_readback
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  mv "$WWW/site" "$WWW/replaced"
+  mkdir -p "$WWW/site/.well-known"
+  cp "$WWW/replaced/.well-known/shared-deploy-$generation-$beacon.txt" "$WWW/site/.well-known/"
+  printf newer > "$WWW/site/index.html"
+  verify_attempt "$generation-$beacon"
+  [ "$status" -eq 2 ]
+  [ "$(cat "$WWW/site/index.html")" = newer ]
+}
+
+@test "rollback reads the restored origin's recorded SHA and refuses a mismatch" {
+  stub_public_readback
+  previous="$RELEASE_SHA"
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  verify_attempt "$generation-$beacon"
+  [ "$status" -eq 0 ]
+
+  for restored in "$previous" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; do
+    RELEASE_SHA=cccccccccccccccccccccccccccccccccccccccc
+    install_step
+    [ "$status" -eq 0 ]
+    read_attempt
+    export RESTORED_SHA="$restored"
+    verify_attempt "$generation-$beacon" 200 "$previous"$'\n'
+    [ "$status" -eq 1 ]
+    if [[ "$restored" == "$previous" ]]; then
+      [[ "$output" == *"Restored origin SHA verified: $previous"* ]]
+    else
+      [[ "$output" == *"Restored origin did not serve its recorded source revision"* ]]
+    fi
+    [ "$(cat "$WWW/site/SOURCE_COMMIT")" = "$previous" ]
+  done
+}
+
+@test "a public beacon with extra binary bytes rolls back" {
+  stub_public_readback
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  export PUBLIC_NUL=true
+  verify_attempt "$generation-$beacon"
+  [ "$status" -eq 1 ]
+  [ "$(cat "$WWW/site/index.html")" = old-site ]
 }

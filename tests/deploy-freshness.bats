@@ -15,8 +15,9 @@ setup() {
 set -eu
 [[ "$1" == --disable ]]
 [[ "$*" != *synthetic_fixture_token* ]]
-[[ "$*" != *--location* ]]
+[[ " $* " != *" --location "* && " $* " != *" --location-trusted "* ]]
 url="${@: -1}"
+arguments="$*"
 printf '%s\n' "$url" >> "$TRACE"
 while (($#)); do
   if [[ "$1" == -o ]]; then
@@ -26,6 +27,14 @@ while (($#)); do
   shift
 done
 case "$url" in
+  http://example.com/|https://example.com/en/)
+    [[ "$arguments" == *"--noproxy *"* && "$arguments" == *"--no-location"* ]] || exit 98
+    if [[ "$url" == https:* ]]; then
+      printf '200\n'
+    else
+      printf '302\n%s' "$HEALTH_REDIRECT"
+    fi
+    ;;
   https://api.github.com/repos/example/site/git/ref/heads/main)
     if IFS= read -r line; then
       [[ "$line" == 'header = "Authorization: Bearer synthetic_fixture_token"' ]]
@@ -33,7 +42,12 @@ case "$url" in
       exit 95
     fi
     [[ "${TRANSPORT_ERROR:-false}" == false ]] || exit 22
-    printf '%s' "$REPLY_BODY" > "$response"
+    if [[ "${MAIN_NUL:-false}" == true ]]; then
+      printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s\0%s"}}' \
+        "${GITHUB_SHA:0:20}" "${GITHUB_SHA:20}" > "$response"
+    else
+      printf '%s' "$REPLY_BODY" > "$response"
+    fi
     printf '%s' "${HTTP_STATUS:-200}"
     ;;
   http://example.com/SOURCE_COMMIT|https://example.com/SOURCE_COMMIT)
@@ -190,4 +204,35 @@ STUB
   [[ "$output" == *"not the canonical stamp"* ]]
   cmp -s original publish/build-info.php
   [ ! -e publish/SOURCE_COMMIT ]
+}
+
+@test "a literal NUL in a main-tip SHA fails closed" {
+  export MAIN_NUL=true
+  check_freshness
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"invalid caller main ref"* ]]
+}
+
+@test "origin health only follows bounded same-domain redirects" {
+  export HEALTH_REDIRECT=https://example.com/en/
+  run bash "$scripts/verify-site-origin-sha.sh" example.com http --health
+  [ "$status" -eq 0 ]
+  [ "$(cat "$TRACE")" = $'http://example.com/\nhttps://example.com/en/' ]
+  : > "$TRACE"
+  export HEALTH_REDIRECT=https://other.example/
+  run bash "$scripts/verify-site-origin-sha.sh" example.com http --health
+  [ "$status" -eq 1 ]
+  [ "$(cat "$TRACE")" = http://example.com/ ]
+}
+
+
+@test "a non-main push skips and an unsupported caller event fails without a request" {
+  export GITHUB_REF=refs/heads/feature
+  check_freshness
+  [ "$status" -eq 0 ]
+  [[ "$output" == *false ]]
+  export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=schedule
+  check_freshness
+  [ "$status" -eq 1 ]
+  [ ! -e "$TRACE" ]
 }

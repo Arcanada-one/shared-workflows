@@ -27,18 +27,47 @@ allocate_webroot_generation() {
   (umask 077; mkdir -- "$generation_state/$generation")
 }
 
-rollback_webroot_generation() {
-  local dst="$1" predecessor="$2" generation="$3" marker="$4"
-  [[ "$generation" =~ ^[0-9]{16}$ && "$marker" =~ ^shared-deploy-$generation-[A-Za-z0-9]{8}\.txt$ ]] || return 2
-  # Only undo the still-live attempt that failed verification.
-  [[ -f "$dst/.well-known/$marker" && ! -L "$dst/.well-known/$marker" ]] || return 2
+webroot_generation_is_live() {
+  local dst="$1" generation="$2" record inode
+  [[ "$generation" =~ ^[0-9]{16}$ && -d "$dst" && ! -L "$dst" ]] || return 2
+  record="$generation_state/$generation/inode"
+  [[ -f "$record" && ! -L "$record" ]] || return 2
+  IFS= read -r inode < "$record" || return 2
+  [[ "$inode" =~ ^[0-9]+:[0-9]+$ && "$(stat -c '%d:%i' -- "$dst")" == "$inode" ]]
+}
+
+rollback_and_verify_webroot() {
+  local dst="$1" predecessor="$2" generation="$3" domain="$4" scheme="$5"
+  local failed="$dst.broken.g$generation" restored_inode record sha_record='' restored_sha
+  webroot_generation_is_live "$dst" "$generation" || return 2
   if [[ -n "$predecessor" ]]; then
     [[ "$predecessor" == "$dst.old.g$generation" && -d "$predecessor" && ! -L "$predecessor" ]] || return 2
   fi
-  local failed="$dst.broken.g$generation"
   [[ ! -e "$failed" && ! -L "$failed" ]] || return 2
   mv -T -- "$dst" "$failed" || return
-  if [[ -n "$predecessor" ]]; then
-    mv -T -- "$predecessor" "$dst"
+  [[ -n "$predecessor" ]] || return 0
+  mv -T -- "$predecessor" "$dst" || return
+  restored_inode="$(stat -c '%d:%i' -- "$dst")" || return
+  for record in "$generation_state"/[0-9]*/inode; do
+    [[ -f "$record" && ! -L "$record" ]] || continue
+    if [[ "$(cat -- "$record")" == "$restored_inode" ]]; then
+      sha_record="${record%/inode}/source-sha"
+    fi
+  done
+  local origin_helper="${BASH_SOURCE[0]%/*}/verify-site-origin-sha.sh"
+  if ! bash "$origin_helper" "$domain" "$scheme" --health; then
+    echo "::error::Restored origin did not pass its health check." >&2
+    return 1
   fi
+  if [[ -z "$sha_record" ]]; then
+    echo "Restored legacy origin responded successfully; predecessor SHA NOT_MEASURED."
+    return 0
+  fi
+  if [[ ! -f "$sha_record" || -L "$sha_record" ]] ||
+    ! IFS= read -r restored_sha < "$sha_record" ||
+    ! bash "$origin_helper" "$domain" "$scheme" "$restored_sha"; then
+    echo "::error::Restored origin did not serve its recorded source revision." >&2
+    return 1
+  fi
+  echo "Restored origin SHA verified: $restored_sha"
 }

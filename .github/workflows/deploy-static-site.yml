@@ -59,19 +59,24 @@ on:
       cloudflare_purge:
         description: >
           Post-deploy Cloudflare cache purge mode. `required` (default) fails the
-          job when CF_API_TOKEN is not forwarded — callers must pass
-          `secrets.CF_API_TOKEN` (or inherit it). `optional` keeps the legacy
-          fail-soft skip when the secret is absent. `off` skips purge entirely.
+          job when the token is missing or the zone cannot be found. `optional`
+          allows a missing token or an empty zone result. `off` skips purge.
         required: false
         type: string
         default: required
+      cloudflare_zone:
+        description: >
+          Use `auto` (default) to look up the deployed domain's zone. Set `none`
+          only for non-Cloudflare domains in optional or off mode.
+        required: false
+        type: string
+        default: auto
     secrets:
       # Declared optional at the secrets: schema level so callers can use
       # `secrets: inherit` or an explicit map. With cloudflare_purge=required
-      # (the default), a missing CF_API_TOKEN fails the purge step — callers must
-      # forward it. Ops Bot notification remains fail-soft when absent.
+      # and cloudflare_zone=auto (the defaults), callers must forward the token.
       CF_API_TOKEN:
-        description: Cloudflare API token (Zone.Zone:Read + Cache Purge:Purge) for the post-deploy cache purge. Required unless cloudflare_purge is optional/off.
+        description: Cloudflare API token (Zone.Zone:Read + Cache Purge:Purge) for the post-deploy cache purge. Required in required purge mode with cloudflare_zone=auto.
         required: false
       OPSBOT_URL:
         description: Ops Bot events endpoint for failure notifications. Optional.
@@ -95,6 +100,10 @@ jobs:
       - name: Checkout site content
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: Checkout shared deployment controls
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -103,6 +112,7 @@ jobs:
           # by the caller; never float independently to a mutable major tag.
           ref: ${{ job.workflow_sha }}
           path: .shared-workflows
+          persist-credentials: false
 
       - name: Check caller main before deployment authorization
         id: freshness
@@ -154,6 +164,24 @@ jobs:
           bash .shared-workflows/scripts/write-build-info.sh "${PUBLISH_DIR}" "$sha"
           printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
 
+      - name: Validate Cloudflare purge inputs
+        if: steps.freshness.outputs.current == 'true'
+        id: cloudflare
+        env:
+          DOMAIN: ${{ inputs.domain }}
+          CLOUDFLARE_PURGE_MODE: ${{ inputs.cloudflare_purge }}
+          CLOUDFLARE_ZONE: ${{ inputs.cloudflare_zone }}
+          CF_API_TOKEN: ${{ inputs.cloudflare_zone != 'none' && inputs.cloudflare_purge != 'off' && secrets.CF_API_TOKEN || '' }}
+        run: |
+          set +x
+          set +a
+          unset cf_token opsbot_key cf_token_json
+          cf_token="${CF_API_TOKEN:-}"
+          unset CF_API_TOKEN OPSBOT_KEY
+          set -euo pipefail
+          cf_token_json="$(printf '%s' "$cf_token" | jq -Rs .)"
+          bash .shared-workflows/scripts/cloudflare-cache.sh lookup <<< "$cf_token_json"
+
       - name: Atomic install (temp-dir + double mv)
         if: steps.freshness.outputs.current == 'true'
         id: install
@@ -161,6 +189,7 @@ jobs:
           WEBROOT: ${{ inputs.webroot }}
           PUBLISH_DIR: ${{ inputs.publish_dir }}
           CALLER_MAIN_TOKEN_JSON: ${{ toJSON(github.token) }}
+          RELEASE_SHA: ${{ steps.stamp.outputs.sha }}
         run: |
           set +x
           set +a
@@ -175,6 +204,7 @@ jobs:
             exit 1
           fi
           dst="/var/www/${WEBROOT}"
+          [[ ! -L "$dst" && "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]] || exit 1
           # Re-assert the publish_dir traversal guard here (defence in depth — this
           # step runs even if the build-stamp step is ever reordered/removed). rsync
           # the CONTENTS of ${PUBLISH_DIR}/ into the webroot: '.' (default) = repo
@@ -226,6 +256,9 @@ jobs:
           (umask 022; set -o noclobber
             printf '%s' "$generation-$beacon" > "$next/.well-known/shared-deploy-$generation-$beacon.txt"
           )
+          # Recovery remains tied to this directory if its public marker disappears.
+          stat -c '%d:%i' -- "$next" > "$generation_state/$generation/inode"
+          printf '%s\n' "$RELEASE_SHA" > "$generation_state/$generation/source-sha"
           # Retain this staging directory if a rename fails.
           trap - EXIT
           predecessor=
@@ -264,120 +297,42 @@ jobs:
         run: |
           set -euo pipefail
           dst="/var/www/${WEBROOT}"
-          # -L follows redirects: sites with a language/canonical redirect
-          # (e.g. `/` -> `/en/`) return 301/302 on `/`; the healthy signal is
-          # the FINAL 2xx after the chain, not the first hop. %{http_code} with
-          # -L reports the last response's code. --resolve pins both :80 and
-          # :443 to loopback so the probe hits this host regardless of scheme.
-          # -k (insecure): this probe bypasses the CDN by resolving to 127.0.0.1,
-          # so it reaches the ORIGIN nginx directly and sees the origin cert
-          # (a Cloudflare origin cert / self-signed, not a publicly-trusted
-          # chain). The probe's job is to confirm the LOCAL webroot serves a 2xx,
-          # not to validate the edge TLS chain — Cloudflare owns edge TLS. Without
-          # -k, an http:// start that 301-redirects to https:// fails cert
-          # verification on loopback (curl 60) even though the site is healthy.
-          if ! code="$(curl --disable -fsSLk -o /dev/null -w '%{http_code}' \
-            --resolve "${DOMAIN}:80:127.0.0.1" \
-            --resolve "${DOMAIN}:443:127.0.0.1" \
-            "${SCHEME}://${DOMAIN}/")" || ! [[ "$code" =~ ^2[0-9]{2}$ ]] ||
+          if ! bash .shared-workflows/scripts/verify-site-origin-sha.sh "$DOMAIN" "$SCHEME" --health ||
             ! bash .shared-workflows/scripts/verify-site-origin-sha.sh "$DOMAIN" "$SCHEME" "$RELEASE_SHA"; then
             echo "::error::origin health or revision check failed for ${DOMAIN} — rolling back"
-            # Restore the predecessor from this install, never a guess by mtime.
             source .shared-workflows/scripts/webroot-generation.sh
             open_webroot_generation_state "$dst"
-            rollback_webroot_generation "$dst" "$PREDECESSOR" "$GENERATION" "shared-deploy-$GENERATION-$BEACON.txt"
+            rollback_and_verify_webroot "$dst" "$PREDECESSOR" "$GENERATION" "$DOMAIN" "$SCHEME"
             exit 1
           fi
-          echo "health check OK (${code}) for ${DOMAIN}"
+          echo "Origin deployment SHA verified: $RELEASE_SHA"
 
-      - name: Cloudflare cache purge (opt-in)
+      - name: Cloudflare cache purge according to configured mode
         id: purge
-        if: steps.install.outputs.installed == 'true'
+        if: steps.install.outputs.installed == 'true' && (steps.cloudflare.outputs.zone != '' || inputs.cloudflare_purge == 'required')
         env:
           DOMAIN: ${{ inputs.domain }}
+          CLOUDFLARE_ZONE_ID: ${{ steps.cloudflare.outputs.zone }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
-          CLOUDFLARE_PURGE_MODE: ${{ inputs.cloudflare_purge }}
         run: |
           set +x
           set +a
-          unset cf_token opsbot_key
+          unset cf_token opsbot_key cf_token_json
           cf_token="${CF_API_TOKEN:-}"
           unset CF_API_TOKEN OPSBOT_KEY
           set -euo pipefail
-          # Parity with Projects/Websites/deploy.sh Cloudflare purge: after the
-          # origin is updated, Cloudflare keeps serving cached HTML until the edge
-          # cache expires. Purge the deployed domain's zone so direct links reflect
-          # the deploy immediately.
-          # Mode (input cloudflare_purge / CLOUDFLARE_PURGE_MODE):
-          #   required (default) — missing CF_API_TOKEN fails the job (issue #9:
-          #     callers that omit secrets: forwarding used to "succeed" while never
-          #     purging). Rotate a live Zone.Zone:Read + Cache Purge token separately.
-          #   optional — legacy fail-soft skip when the secret is unset.
-          #   off — skip purge entirely.
-          # Non-CF domains (empty zone list) still skip with a note in required/optional.
-          # Runs only after a green health check (this step is unreached on rollback).
-          mode="${CLOUDFLARE_PURGE_MODE:-required}"
-          case "${mode}" in
-            required|optional|off) ;;
-            *)
-              echo "::error::cloudflare_purge must be required|optional|off (got '${mode}')." >&2
-              exit 1
-              ;;
-          esac
-          if [ "${mode}" = "off" ]; then
-            echo "NOTE: cloudflare_purge=off — skipping Cloudflare cache purge."
-            exit 0
-          fi
-          if [ -z "$cf_token" ]; then
-            if [ "${mode}" = "required" ]; then
-              echo "::error::CF_API_TOKEN is not set but cloudflare_purge=required. Forward secrets.CF_API_TOKEN from the caller (or use secrets: inherit). Do not hide a missing purge behind a green deploy." >&2
-              exit 1
-            fi
-            echo "NOTE: CF_API_TOKEN secret not set — skipping Cloudflare cache purge (edge self-expires)."
-            exit 0
-          fi
-          # Preserve the base lookup behavior while handing off its bearer on stdin.
-          if ! [[ "$cf_token" =~ ^[A-Za-z0-9_-]+$ ]]; then
-            echo "::error::CF_API_TOKEN has an invalid format." >&2
-            exit 1
-          fi
-          zones_resp="$(curl --disable --config - -fsS --max-redirs 0 --max-time 20 \
-            "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}" \
-            < <(printf 'header = "Authorization: Bearer %s"\n' "$cf_token"))"
-          if ! printf '%s' "${zones_resp}" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
-            echo "::error::Cloudflare zone lookup did not report success." >&2
-            exit 1
-          fi
-          zone="$(printf '%s' "${zones_resp}" \
-            | tr -d '\r\n' \
-            | grep -Eo '"id"[[:space:]]*:[[:space:]]*"[0-9a-f]{32}"' \
-            | head -1 | grep -Eo '[0-9a-f]{32}' || true)"
-          if [ -z "${zone}" ]; then
-            echo "NOTE: ${DOMAIN} is not a Cloudflare zone — skipping purge."
-            exit 0
-          fi
-          echo "Purging Cloudflare cache for ${DOMAIN} (zone ${zone}) ..."
-          resp="$(curl --disable --config - -fsS --max-redirs 0 --max-time 30 -X POST \
-            --write-out '\n%{http_code}' \
-            "https://api.cloudflare.com/client/v4/zones/${zone}/purge_cache" \
-            -H "Content-Type: application/json" \
-            --data '{"purge_everything":true}' \
-            < <(printf 'header = "Authorization: Bearer %s"\n' "$cf_token"))"
-          if [[ "${resp##*$'\n'}" != 200 ]]; then
-            echo "::error::Cloudflare did not return HTTP 200." >&2
-            exit 1
-          fi
-          if ! jq -se 'length == 1 and .[0].success == true' >/dev/null 2>&1 <<< "${resp%$'\n'*}"; then
-            echo "::error::Cloudflare cache purge did not report success." >&2
-            exit 1
-          fi
-          echo "Cloudflare cache purged (purge_everything)."
-          printf 'purged=true\n' >> "$GITHUB_OUTPUT"
+          cf_token_json="$(printf '%s' "$cf_token" | jq -Rs .)"
+          bash .shared-workflows/scripts/cloudflare-cache.sh purge <<< "$cf_token_json"
 
       - name: Verify the public deployment generation
         id: public_verify
-        if: steps.install.outputs.installed == 'true' && steps.purge.outputs.purged == 'true' && steps.purge.outcome == 'success'
+        if: >-
+          success() && steps.install.outputs.installed == 'true' &&
+          (steps.purge.outcome == 'success' ||
+           (inputs.cloudflare_purge != 'required' && steps.cloudflare.outcome == 'success' &&
+            steps.purge.outcome == 'skipped'))
         env:
+          SCHEME: ${{ inputs.health_scheme }}
           DOMAIN: ${{ inputs.domain }}
           WEBROOT: ${{ inputs.webroot }}
           GENERATION: ${{ steps.install.outputs.generation }}
@@ -386,7 +341,7 @@ jobs:
           RELEASE_SHA: ${{ steps.stamp.outputs.sha }}
         run: |
           bash .shared-workflows/scripts/verify-webroot-generation.sh \
-            "$DOMAIN" "$WEBROOT" "$GENERATION" "$BEACON" "$PREDECESSOR" "$RELEASE_SHA"
+            "$DOMAIN" "$WEBROOT" "$GENERATION" "$BEACON" "$PREDECESSOR" "$RELEASE_SHA" "$SCHEME"
 
       - name: Prune old webroot generations after public verification
         if: steps.public_verify.outcome == 'success'

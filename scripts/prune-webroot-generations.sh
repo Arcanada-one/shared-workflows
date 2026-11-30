@@ -69,9 +69,11 @@ for (( index=retain; index<${#sorted[@]}; index++ )); do
   # strictly greater than its own. The strict comparison conservatively also
   # protects the immediate predecessor of the most recently verified attempt.
   [[ "$retirement" < "$latest_verified" ]] || continue
+  # Only this retirement attempt's verification releases its predecessor.
+  [[ -d "$generation_state/$retirement/verified" ]] || continue
   candidate="$parent/$webroot.old.g$retirement"
   [[ "$candidate" != "$preserve" ]] || continue
   rm -rf -- "$candidate"
   echo "[prune-webroot] removed $candidate"
 done
-echo "[prune-webroot] kept the newest verified generation and later archives"
+echo "[prune-webroot] retained unresolved and recent archives"
