@@ -17,16 +17,21 @@ Push-to-main deploy for static / PHP sites onto the `arcana-www` self-hosted
 runner. Atomic install via temp-dir + double `mv` (opcache-safe — no fpm reload
 needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 
-Pipeline: checkout → disk preflight → optional `build` → footer build-stamp →
-filtered atomic install → health check (rollback on failure) → retain two rollback
-generations → Cloudflare cache purge (opt-in) → Ops Bot notify on failure.
+Pipeline: checkout the requested commit → read live main → disk preflight →
+optional build → footer build stamp → validate Cloudflare purge inputs →
+read live main under the webroot lock → atomic install → origin health and
+full SHA verification → Cloudflare cache purge → public full SHA verification →
+prune eligible archives. A superseded main push skips deployment. A stale
+manual dispatch or a failed live-main read fails the job. A failed step triggers
+the Ops Bot notification.
 
 **Disk controls.** Before dependency installation/build, the workflow warns at
 80% filesystem usage and fails at 90%. The publish rsync excludes dependency and
 cache directories (`node_modules`, `.cache`, `.venv`, and equivalents) at every
-depth while preserving legitimate `dist`/`build` content. After a green health
-check, it keeps the two newest `${webroot}.old.<sha>` rollback generations and
-removes only older controlled-name directories.
+depth while preserving legitimate `dist`/`build` content. After purge and public verification, it keeps the two newest sequenced
+archives, the current predecessor, the newest verified generation and later
+generations. Host-local verification records survive later runs. Archives
+without a trusted sequence remain available.
 
 **Footer build-stamp.** Before the atomic install the workflow writes
 `build-info.php` (`$config['build_sha'] = '<short-sha>'`) from this site repo's
@@ -39,23 +44,34 @@ keep it gitignored in the site repo.
 deployed domain's CF zone (`purge_everything`) so direct links reflect the deploy
 immediately. Input `cloudflare_purge` (default `required`):
 
-- `required` — missing `CF_API_TOKEN` fails the job. Callers **must** forward
-  `secrets.CF_API_TOKEN` (explicit map or `secrets: inherit`). This closes the
-  failure mode where a green deploy silently skipped purge because the secret
-  was never mapped (shared-workflows#9).
-- `optional` — legacy fail-soft skip when the secret is unset.
+- `required` — a missing `CF_API_TOKEN` or an empty zone lookup fails the job.
+  Forward `secrets.CF_API_TOKEN` with an explicit map or `secrets: inherit`.
+- `optional` — log a skip when the secret is unset or the zone lookup is empty.
 - `off` — skip purge entirely.
 
-A domain that is not a CF zone is still skipped with a note (even in `required`
-mode). Grant the token `Zone.Zone:Read` and `Cache Purge:Purge`. A 403 on zone
-lookup means the stored token is dead — rotate it; code cannot invent a live
-credential.
+Input `cloudflare_zone` defaults to `auto`, which resolves the deployed domain's
+zone before the webroot moves. The unique returned zone must have the requested
+domain name. Set `cloudflare_zone: none` only for a non-Cloudflare
+domain with `optional` or `off` mode. Pairing `none` with `required` fails before
+installation. An allowed skip logs the decision without making a request.
+Grant the token `Zone.Zone:Read` and `Cache Purge:Purge` for the target zone.
+HTTP errors, ambiguous zone results and unsuccessful API responses fail the
+workflow. Before purge, the workflow confirms origin health and reads the full
+commit SHA from an attempt-specific `.well-known` URL on loopback. Origin probes
+bypass proxies. The health probe follows only bounded redirects within the
+configured origin, allowing HTTP to upgrade to HTTPS. The public check requires
+HTTP 200, normal HTTPS verification and the same full SHA. Successful probes
+report the observed SHA.
 
-The post-deploy health check follows redirects (`curl -L`) and accepts any
-final `2xx`: a site whose `/` issues a language/canonical redirect
-(e.g. `/` → `/en/`) is healthy when the chain lands on a `2xx`. A `3xx` that
-`-L` cannot follow (off-host `Location`), or any `4xx`/`5xx`/connection error,
-triggers rollback to the previous webroot.
+A failed required purge leaves the verified origin and its predecessor in place
+and skips public verification and pruning. A failed origin or public readback
+restores the predecessor from the same install, then verifies its health and
+its full SHA when the archive has a recorded SHA. Legacy archives have a health
+readback and no full SHA claim. An explicit purge skip does not write a public
+verification record or trigger pruning. Each bearer enters through a step-local
+environment mapping. The shell clears the inherited binding before launching any
+child process. Curl receives bearer configuration on stdin with redirect
+following disabled.
 
 Caller example (in a private site repo, `.github/workflows/deploy.yml`):
 
@@ -66,8 +82,8 @@ jobs:
   call:
     uses: Arcanada-one/shared-workflows/.github/workflows/deploy-static-site.yml@v1
     with:
-      domain: cubrim.com
-      webroot: cubrim.com
+      domain: example.com
+      webroot: example.com
       # cloudflare_purge: required  # default
     secrets:
       CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}

@@ -158,8 +158,8 @@ refused_with() {
 @test "workflow runs the guarded sync before it touches the live webroot" {
   workflow="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
   sync_line="$(grep -n 'scripts/sync-publish-tree.sh "./${PUBLISH_DIR}" "${next}"' "$workflow" | cut -d: -f1)"
-  retire_line="$(grep -n 'mv "${dst}" "${dst}.old.${sha}"' "$workflow" | cut -d: -f1)"
-  install_line="$(grep -n 'mv "${next}" "${dst}"' "$workflow" | cut -d: -f1)"
+  retire_line="$(grep -n 'mv -T -- "${dst}" "$predecessor"' "$workflow" | cut -d: -f1)"
+  install_line="$(grep -n 'mv -T -- "${next}" "${dst}"' "$workflow" | cut -d: -f1)"
   [ -n "$sync_line" ] && [ -n "$retire_line" ] && [ -n "$install_line" ] \
     && [ "$sync_line" -lt "$retire_line" ] && [ "$sync_line" -lt "$install_line" ] \
     && grep -qx '          set -euo pipefail' "$workflow"
