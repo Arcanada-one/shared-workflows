@@ -57,6 +57,7 @@ on:
           job when CF_API_TOKEN is not forwarded — callers must pass
           `secrets.CF_API_TOKEN` (or inherit it). `optional` keeps the legacy
           fail-soft skip when the secret is absent. `off` skips purge entirely.
+          An attempted purge fails if the zone lookup returns no zone.
         required: false
         type: string
         default: required
@@ -287,7 +288,7 @@ jobs:
           #     purging). Rotate a live Zone.Zone:Read + Cache Purge token separately.
           #   optional — legacy fail-soft skip when the secret is unset.
           #   off — skip purge entirely.
-          # Non-CF domains (empty zone list) still skip with a note in required/optional.
+          # Once purge is attempted, an empty zone lookup fails in either mode.
           # Runs only after a green health check (this step is unreached on rollback).
           mode="${CLOUDFLARE_PURGE_MODE:-required}"
           case "${mode}" in
@@ -321,8 +322,8 @@ jobs:
             | grep -Eo '"id"[[:space:]]*:[[:space:]]*"[0-9a-f]{32}"' \
             | head -1 | grep -Eo '[0-9a-f]{32}' || true)"
           if [ -z "${zone}" ]; then
-            echo "NOTE: ${DOMAIN} is not a Cloudflare zone — skipping purge."
-            exit 0
+            echo "::error::Cloudflare zone lookup returned no zone for ${DOMAIN}." >&2
+            exit 1
           fi
           echo "Purging Cloudflare cache for ${DOMAIN} (zone ${zone}) ..."
           resp="$(curl -fsS --max-time 30 -X POST \

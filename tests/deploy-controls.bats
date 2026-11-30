@@ -98,6 +98,7 @@ run_cloudflare_step() {
   run env \
     DOMAIN=example.com \
     CF_API_TOKEN=synthetic-test-token \
+    CLOUDFLARE_PURGE_MODE="${2:-required}" \
     CURL_SCENARIO="$1" \
     CURL_LOG="$CURL_LOG" \
     PATH="$CF_BIN:$PATH" \
@@ -233,13 +234,16 @@ assert_cloudflare_outputs_redacted() {
     && grep -A1 '^permissions:$' "$janitor" | grep -qF 'contents: read'
 }
 
-@test "Cloudflare empty zone lookup skips purge successfully with an explicit note" {
+@test "Cloudflare empty zone lookup fails without attempting purge" {
   setup_cloudflare_fixture
-  run_cloudflare_step empty-zone
-  assert_cloudflare_outputs_redacted \
-    && [ "$status" -eq 0 ] \
-    && [[ "$output" == *"NOTE: example.com is not a Cloudflare zone — skipping purge."* ]] \
-    && [ "$(wc -l < "$CURL_LOG")" -eq 1 ]
+  for mode in required optional; do
+    : > "$CURL_LOG"
+    run_cloudflare_step empty-zone "$mode"
+    assert_cloudflare_outputs_redacted || return 1
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"Cloudflare zone lookup returned no zone for example.com."* ]] || return 1
+    [ "$(cat "$CURL_LOG")" = lookup ] || return 1
+  done
 }
 
 @test "Cloudflare authentication error remains a hard failure" {

@@ -19,7 +19,7 @@ needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 
 Pipeline: checkout → disk preflight → optional `build` → footer build-stamp →
 filtered atomic install → health check (rollback on failure) → retain two rollback
-generations → Cloudflare cache purge (opt-in) → Ops Bot notify on failure.
+generations → Cloudflare cache purge → Ops Bot notify on failure.
 
 **Disk controls.** Before dependency installation/build, the workflow warns at
 80% filesystem usage and fails at 90%. The publish rsync excludes dependency and
@@ -46,10 +46,9 @@ immediately. Input `cloudflare_purge` (default `required`):
 - `optional` — legacy fail-soft skip when the secret is unset.
 - `off` — skip purge entirely.
 
-A domain that is not a CF zone is still skipped with a note (even in `required`
-mode). Grant the token `Zone.Zone:Read` and `Cache Purge:Purge`. A 403 on zone
-lookup means the stored token is dead — rotate it; code cannot invent a live
-credential.
+An attempted purge fails the job if the lookup returns no zone, in both
+`required` and `optional` modes. Grant the token `Zone.Zone:Read` and
+`Cache Purge:Purge`. Use `off` for domains without a Cloudflare zone.
 
 The post-deploy health check follows redirects (`curl -L`) and accepts any
 final `2xx`: a site whose `/` issues a language/canonical redirect
