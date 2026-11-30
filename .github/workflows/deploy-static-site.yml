@@ -56,6 +56,11 @@ on:
         required: false
         type: string
         default: ""
+      public_source_repository:
+        description: Optional public owner/repo whose live main must still match public_source_sha at cutover.
+        required: false
+        type: string
+        default: ""
       cloudflare_purge:
         description: >
           Post-deploy Cloudflare cache purge mode. `required` (default) fails the
@@ -84,6 +89,10 @@ on:
       OPSBOT_KEY:
         description: Ops Bot bearer token for failure notifications. Optional.
         required: false
+    outputs:
+      installed:
+        description: True after an atomic install. Empty when a superseded push skips.
+        value: ${{ jobs.deploy.outputs.installed }}
 
 permissions:
   contents: read
@@ -91,6 +100,8 @@ permissions:
 jobs:
   deploy:
     runs-on: [self-hosted, linux, arcana-www, sites]
+    outputs:
+      installed: ${{ steps.install.outputs.installed }}
     concurrency:
       # Per-domain serialization; never cancel a deploy mid-flight — an
       # interrupted rsync/mv leaves the webroot in a torn state.
@@ -190,6 +201,8 @@ jobs:
           PUBLISH_DIR: ${{ inputs.publish_dir }}
           CALLER_MAIN_TOKEN_JSON: ${{ toJSON(github.token) }}
           RELEASE_SHA: ${{ steps.stamp.outputs.sha }}
+          PUBLIC_SOURCE_REPOSITORY: ${{ inputs.public_source_repository }}
+          PUBLIC_SOURCE_SHA: ${{ inputs.public_source_sha }}
         run: |
           set +x
           set +a
@@ -249,6 +262,18 @@ jobs:
             exit 0
           fi
           [[ "$current" == true ]]
+          if [[ -n "${PUBLIC_SOURCE_REPOSITORY:-}" ]]; then
+            if ! command -v python3 >/dev/null 2>&1; then
+              echo "::error::python3 is required on the site deploy runner to validate the caller main ref." >&2
+              exit 1
+            fi
+            public_current="$(python3 -I .shared-workflows/scripts/check-public-source-main.py \
+              "$PUBLIC_SOURCE_REPOSITORY" "${PUBLIC_SOURCE_SHA:-}" "$GITHUB_EVENT_NAME")"
+            if [[ "$public_current" == false ]]; then
+              exit 0
+            fi
+            [[ "$public_current" == true ]]
+          fi
           allocate_webroot_generation
           beacon="${next##*.}"
           mkdir -p -- "$next/.well-known"
