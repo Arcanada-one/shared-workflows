@@ -11,6 +11,7 @@ setup() {
   mkdir -p "$WWW/site" "$WORK/.shared-workflows/scripts" "$BATS_TEST_TMPDIR/bin"
   cp "$BATS_TEST_DIRNAME/../scripts/"{sync-publish-tree,webroot-generation}.sh "$WORK/.shared-workflows/scripts/"
   cp "$BATS_TEST_DIRNAME/../scripts/verify-site-origin-sha.sh" "$WORK/.shared-workflows/scripts/"
+  cp "$BATS_TEST_DIRNAME/../scripts/check-public-source-main.py" "$WORK/.shared-workflows/scripts/"
   cat > "$WORK/.shared-workflows/scripts/check-site-main.sh" <<'STUB'
 set -eu
 [[ ! -v CALLER_MAIN_TOKEN_JSON && ! -v caller_main_token_json && "$#" -eq 0 ]]
@@ -55,6 +56,7 @@ install_step() {
     GITHUB_API_URL=https://api.github.com GITHUB_REPOSITORY=example/site GITHUB_REF="${CALLER_REF:-refs/heads/main}" \
     GITHUB_EVENT_NAME="${CALLER_EVENT:-push}" GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
     CALLER_MAIN_TOKEN_JSON='"synthetic_install_token"' caller_main_token_json=synthetic_ambient \
+    PUBLIC_SOURCE_REPOSITORY="${PUBLIC_SOURCE_REPOSITORY:-}" PUBLIC_SOURCE_SHA="${PUBLIC_SOURCE_SHA:-}" \
     /bin/bash -c 'cd "$1" && /bin/bash -ax "$2"' _ "$WORK" "$STEP"
 }
 
@@ -87,6 +89,116 @@ live_site_untouched() {
   [ "$status" -ne 0 ] \
     && [ "$(cat "$WWW/site/index.html")" = old-site ] \
     && [ "$(find "$WWW" -mindepth 1 -maxdepth 1 ! -name .site.deploy-generations | wc -l)" -eq 1 ]
+}
+
+public_source_fixture() {
+  export PUBLIC_SOURCE_REPOSITORY=example/example PUBLIC_SOURCE_SHA="$RELEASE_SHA"
+  export PUBLIC_BODY="$BATS_TEST_TMPDIR/public-body" PUBLIC_CALL="$BATS_TEST_TMPDIR/public-call"
+  export GENERATION_DIRECTORY="$WWW/.site.deploy-generations"
+  cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+[[ "$1" == --disable && "${@: -1}" == https://api.github.com/repos/example/example/git/ref/heads/main ]]
+[[ "$*" != *Authorization* && "$*" != *synthetic_install_token* && "$*" != *--location* ]]
+[[ ! -v CALLER_MAIN_TOKEN_JSON && ! -v caller_main_token_json ]]
+rc=0
+flock -n -E 42 "$GENERATION_DIRECTORY" true || rc=$?
+[[ "$rc" -eq 42 ]]
+printf 'generation lock held\n' >> "$PUBLIC_CALL"
+[[ "${PUBLIC_TRANSPORT_ERROR:-false}" == false ]] || exit 7
+cat "$PUBLIC_BODY"
+printf '\n%s' "${PUBLIC_HTTP_STATUS:-200}"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+  printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}' "$RELEASE_SHA" > "$PUBLIC_BODY"
+}
+
+public_source_skip_preserves_origin() {
+  [ "$status" -eq 0 ] \
+    && [ "$(cat "$WWW/site/index.html")" = old-site ] \
+    && [ ! -s "$BATS_TEST_TMPDIR/install-output" ] \
+    && [ "$(cat "$PUBLIC_CALL")" = "generation lock held" ] \
+    && [ -z "$(ls -A "$GENERATION_DIRECTORY")" ] \
+    && [ "$(find "$WWW" -mindepth 1 -maxdepth 1 ! -name .site.deploy-generations | wc -l)" -eq 1 ]
+}
+
+@test "current public main installs under the generation lock and exposes the install result" {
+  public_source_fixture
+  install_step
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WWW/site/index.html")" = new-site ]
+  [ "$(cat "$PUBLIC_CALL")" = "generation lock held" ]
+  grep -qxF 'installed=true' "$BATS_TEST_TMPDIR/install-output"
+  grep -qF 'value: ${{ jobs.deploy.outputs.installed }}' "$WORKFLOW"
+  grep -qF 'installed: ${{ steps.install.outputs.installed }}' "$WORKFLOW"
+}
+
+@test "public main advancing during staging makes a push skip without touching the live webroot" {
+  public_source_fixture
+  after_copy "sed -i 's/$RELEASE_SHA/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/' \"\$PUBLIC_BODY\""
+  install_step
+  public_source_skip_preserves_origin
+}
+
+@test "a stale public source on manual dispatch fails before generation allocation" {
+  public_source_fixture
+  sed -i "s/$RELEASE_SHA/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/" "$PUBLIC_BODY"
+  export CALLER_EVENT=workflow_dispatch
+  install_step
+  live_site_untouched
+  [ ! -s "$BATS_TEST_TMPDIR/install-output" ]
+  [ -z "$(ls -A "$GENERATION_DIRECTORY")" ]
+}
+
+@test "public ref rejects malformed duplicate and nonstandard JSON before install" {
+  public_source_fixture
+  local body valid
+  valid="$(cat "$PUBLIC_BODY")"
+  for body in 'not json' "$valid $valid" \
+    '{"ref":"refs/heads/main","object":null}' \
+    "{\"ref\":\"refs/heads/main\",\"ref\":\"refs/heads/main\",\"object\":{\"type\":\"commit\",\"sha\":\"$RELEASE_SHA\"}}" \
+    "${valid%\}},\"metadata\":NaN}" "${valid%\}},\"metadata\":Infinity}" "${valid%\}},\"metadata\":-Infinity}"; do
+    printf '%s' "$body" > "$PUBLIC_BODY"
+    install_step
+    live_site_untouched
+    [ ! -s "$BATS_TEST_TMPDIR/install-output" ]
+    [ -z "$(ls -A "$GENERATION_DIRECTORY")" ]
+  done
+}
+
+@test "public ref transport error and redirects fail closed" {
+  public_source_fixture
+  export PUBLIC_TRANSPORT_ERROR=true
+  install_step
+  live_site_untouched
+  export PUBLIC_TRANSPORT_ERROR=false PUBLIC_HTTP_STATUS=302
+  install_step
+  live_site_untouched
+  [ ! -s "$BATS_TEST_TMPDIR/install-output" ]
+  [ -z "$(ls -A "$GENERATION_DIRECTORY")" ]
+}
+
+@test "public verifier rejects an unsafe repository and a missing explicit SHA without making a request" {
+  public_source_fixture
+  export PUBLIC_SOURCE_REPOSITORY='example/..'
+  install_step
+  live_site_untouched
+  [ ! -e "$PUBLIC_CALL" ]
+  export PUBLIC_SOURCE_REPOSITORY=example/example PUBLIC_SOURCE_SHA=
+  install_step
+  live_site_untouched
+  [ ! -e "$PUBLIC_CALL" ]
+}
+
+@test "omitting the public source repository installs with the existing private-only gate" {
+  public_source_fixture
+  unset PUBLIC_SOURCE_REPOSITORY PUBLIC_SOURCE_SHA
+  rm "$WORK/.shared-workflows/scripts/check-public-source-main.py"
+  install_step
+  [ "$status" -eq 0 ]
+  [ "$(cat "$WWW/site/index.html")" = new-site ]
+  [ ! -e "$PUBLIC_CALL" ]
+  grep -qxF 'installed=true' "$BATS_TEST_TMPDIR/install-output"
 }
 
 @test "install step promotes a clean tree, keeps server .env files and the source directory mode" {
