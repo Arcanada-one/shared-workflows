@@ -8,7 +8,7 @@ setup() {
   WWW="$BATS_TEST_TMPDIR/www"
   WORK="$BATS_TEST_TMPDIR/checkout"
   mkdir -p "$WWW/site" "$WORK/.shared-workflows/scripts" "$BATS_TEST_TMPDIR/bin"
-  cp "$BATS_TEST_DIRNAME/../scripts/sync-publish-tree.sh" "$WORK/.shared-workflows/scripts/"
+  cp "$BATS_TEST_DIRNAME/../scripts/"{sync-publish-tree,webroot-generation}.sh "$WORK/.shared-workflows/scripts/"
   printf old-site > "$WWW/site/index.html"
   printf new-site > "$WORK/index.html"
   chmod 755 "$WORK"
@@ -26,6 +26,7 @@ teardown() {
 }
 
 install_step() {
+  : > "$BATS_TEST_TMPDIR/install-output"
   run env WEBROOT=site PUBLISH_DIR=. GITHUB_SHA=0123456789abcdef GITHUB_OUTPUT="$BATS_TEST_TMPDIR/install-output" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
     bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$STEP"
 }
@@ -149,10 +150,99 @@ live_site_untouched() {
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
   ' "$WORKFLOW" | sed "s#\"/var/www/#\"$WWW/#" > "$BATS_TEST_TMPDIR/health.sh"
-  run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" \
-    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_TMPDIR/health.sh"
+  generation="$(sed -n 's/^generation=//p' "$BATS_TEST_TMPDIR/install-output")"
+  beacon="$(sed -n 's/^beacon=//p' "$BATS_TEST_TMPDIR/install-output")"
+  run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" GENERATION="$generation" BEACON="$beacon" \
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$BATS_TEST_TMPDIR/health.sh"
   [ "$status" -eq 1 ] &&
     [ "$(cat "$WWW/site/index.html")" = old-site ] &&
     [ "$(cat "$WWW/site.old.unrelated/index.html")" = unrelated ] &&
     [ "$(cat "$WWW/site.broken.${predecessor##*.}/index.html")" = new-site ]
+}
+
+read_attempt() {
+  predecessor="$(sed -n 's/^predecessor=//p' "$BATS_TEST_TMPDIR/install-output")"
+  generation="$(sed -n 's/^generation=//p' "$BATS_TEST_TMPDIR/install-output")"
+  beacon="$(sed -n 's/^beacon=//p' "$BATS_TEST_TMPDIR/install-output")"
+}
+
+stub_public_readback() {
+  cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$*" == *"/purge_cache"* ]]; then
+  IFS= read -r config
+  [[ "$config" == 'header = "Authorization: Bearer synthetic-purge-failure"' ]]
+  printf '{"success":false}\n200'
+  exit 0
+fi
+[[ "$1" == --disable && "$2" == --no-location && "$3 $4" == "--proto =https" ]]
+[[ "${*: -1}" == "https://example.com/.well-known/shared-deploy-$EXPECTED.txt" ]]
+printf '%s\n%s' "$PUBLIC_BODY" "$PUBLIC_STATUS"
+STUB
+  chmod +x "$BATS_TEST_TMPDIR/bin/curl"
+}
+
+verify_attempt() {
+  run env WEBROOT_PARENT="$WWW" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
+    EXPECTED="$generation-$beacon" PUBLIC_BODY="$1" PUBLIC_STATUS="${2:-200}" \
+    bash "$BATS_TEST_DIRNAME/../scripts/verify-webroot-generation.sh" example.com site \
+      "$generation" "$beacon" "$predecessor"
+}
+
+@test "a later prune preserves the last verified origin across a failed purge" {
+  stub_public_readback
+  printf verified-site > "$WORK/index.html"
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  verified="$generation"
+  verify_attempt "$generation-$beacon"
+  [ "$status" -eq 0 ]
+  [ -d "$WWW/.site.deploy-generations/$verified/verified" ]
+
+  printf purge-failed-site > "$WORK/index.html"
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  unverified="$generation"
+  protected="$predecessor"
+  run env DOMAIN=example.com CLOUDFLARE_ZONE_ID=0123456789abcdef0123456789abcdef \
+    PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" purge \
+    <<<'"synthetic-purge-failure"'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"purge did not report success"* ]]
+  # A red purge skips verification, so its generation has no verified marker.
+  [ ! -e "$WWW/.site.deploy-generations/$unverified/verified" ]
+
+  printf next-site > "$WORK/index.html"
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  # Stress the pruner before the new run verifies. The current predecessor
+  # alone would not protect the earlier verified archive with retention one.
+  run env WEBROOT_PARENT="$WWW" RETAIN_GENERATIONS=1 PRESERVE_GENERATION="$predecessor" \
+    bash "$BATS_TEST_DIRNAME/../scripts/prune-webroot-generations.sh" site
+  [ "$status" -eq 0 ]
+  [ "$(cat "$protected/index.html")" = verified-site ]
+  [ "$(cat "$predecessor/index.html")" = purge-failed-site ]
+
+  verify_attempt "$generation-$beacon"
+  [ "$status" -eq 0 ]
+  [ -d "$WWW/.site.deploy-generations/$generation/verified" ]
+  run env WEBROOT_PARENT="$WWW" PRESERVE_GENERATION="$predecessor" \
+    bash "$BATS_TEST_DIRNAME/../scripts/prune-webroot-generations.sh" site
+  [ "$status" -eq 0 ]
+  [ "$(cat "$protected/index.html")" = verified-site ]
+}
+
+@test "a stale public body restores the predecessor without creating a verified marker" {
+  install_step
+  [ "$status" -eq 0 ]
+  read_attempt
+  stub_public_readback
+  verify_attempt older-public-response
+  [ "$status" -eq 1 ]
+  [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
+  [ "$(cat "$WWW/site/index.html")" = old-site ]
 }
