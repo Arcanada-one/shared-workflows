@@ -19,7 +19,8 @@ needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 
 Pipeline: checkout → disk preflight → optional `build` → footer build-stamp →
 filtered atomic install → health check (rollback on failure) → retain two rollback
-generations → Cloudflare cache purge (opt-in) → Ops Bot notify on failure.
+generations → Cloudflare cache purge according to the configured mode →
+Ops Bot notify on failure.
 
 **Disk controls.** Before dependency installation/build, the workflow warns at
 80% filesystem usage and fails at 90%. The publish rsync excludes dependency and
@@ -39,17 +40,17 @@ keep it gitignored in the site repo.
 deployed domain's CF zone (`purge_everything`) so direct links reflect the deploy
 immediately. Input `cloudflare_purge` (default `required`):
 
-- `required` — missing `CF_API_TOKEN` fails the job. Callers **must** forward
-  `secrets.CF_API_TOKEN` (explicit map or `secrets: inherit`). This closes the
-  failure mode where a green deploy silently skipped purge because the secret
-  was never mapped (shared-workflows#9).
-- `optional` — legacy fail-soft skip when the secret is unset.
+- `required` — a missing `CF_API_TOKEN` or an empty zone lookup fails the job.
+  Forward `secrets.CF_API_TOKEN` with an explicit map or `secrets: inherit`.
+- `optional` — log a skip when the secret is unset or the zone lookup is empty.
 - `off` — skip purge entirely.
 
-A domain that is not a CF zone is still skipped with a note (even in `required`
-mode). Grant the token `Zone.Zone:Read` and `Cache Purge:Purge`. A 403 on zone
-lookup means the stored token is dead — rotate it; code cannot invent a live
-credential.
+Input `cloudflare_zone` defaults to `auto`, which looks up the deployed domain's
+zone. Set `cloudflare_zone: none` only for a domain that does not use Cloudflare.
+The workflow then logs the skip without making a request or requiring a token.
+Grant the token `Zone.Zone:Read` and `Cache Purge:Purge` for the target zone.
+HTTP errors, ambiguous zone results and unsuccessful API responses fail the
+workflow. The purge runs after installation and health verification.
 
 The post-deploy health check follows redirects (`curl -L`) and accepts any
 final `2xx`: a site whose `/` issues a language/canonical redirect
@@ -66,8 +67,8 @@ jobs:
   call:
     uses: Arcanada-one/shared-workflows/.github/workflows/deploy-static-site.yml@v1
     with:
-      domain: cubrim.com
-      webroot: cubrim.com
+      domain: example.com
+      webroot: example.com
       # cloudflare_purge: required  # default
     secrets:
       CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}

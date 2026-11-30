@@ -21,6 +21,7 @@ setup() {
 setup_cloudflare_fixture() {
   WORKFLOW="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
   CF_SCRIPT="$BATS_TEST_TMPDIR/cloudflare-purge.sh"
+  CF_TEMPLATE="$BATS_TEST_TMPDIR/cloudflare-purge.template"
   CF_BIN="$BATS_TEST_TMPDIR/bin"
   CURL_LOG="$BATS_TEST_TMPDIR/curl.log"
   mkdir -p "$CF_BIN"
@@ -28,14 +29,24 @@ setup_cloudflare_fixture() {
   awk '
     /^      - name: Cloudflare cache purge / { in_step = 1; next }
     in_step && /^        run: \|$/ { in_run = 1; next }
+    in_step && !in_run && /^[[:space:]]*CF_API_TOKEN:/ { exported_token = 1 }
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
-  ' "$WORKFLOW" > "$CF_SCRIPT"
+    END { if (!in_run || exported_token) exit 1 }
+  ' "$WORKFLOW" > "$CF_TEMPLATE" || return 1
 
   cat > "$CF_BIN/curl" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ ${CF_API_TOKEN+x} || ${cf_token+x} || "$*" == *synthetic-test-token* ||
+      "$1 $2 $3" != "--disable --config -" ]] ||
+   ! IFS= read -r config ||
+   [[ "$config" != 'header = "Authorization: Bearer synthetic-test-token"' ]]; then
+  printf '%s\n' "unexpected credential transport" >> "$CURL_LOG"
+  exit 65
+fi
 if [[ "$*" == *"/purge_cache"* ]]; then
+  [[ "$*" == *"zones/0123456789abcdef0123456789abcdef/purge_cache"* ]]
   printf '%s\n' purge >> "$CURL_LOG"
   case "$CURL_SCENARIO" in
     purge-http-error)
@@ -46,7 +57,7 @@ if [[ "$*" == *"/purge_cache"* ]]; then
       printf '%s\n' '{"success":false,"errors":[{"message":"SENSITIVE_PURGE_HTTP_BODY"}]}'
       ;;
     purge-api-error)
-      printf '%s\n' '{"success":false,"errors":[{"message":"SENSITIVE_PURGE_API_BODY"}]}'
+      printf '%s\n' '{"success":false,"errors":[{"message":"SENSITIVE_PURGE_API_BODY","success":true}]}'
       ;;
     noncompact-success)
       printf '%s\n' '{"success" : true}'
@@ -59,10 +70,14 @@ if [[ "$*" == *"/purge_cache"* ]]; then
   exit 0
 fi
 
+[[ "$*" == *"--get --data-urlencode name=example.com https://api.cloudflare.com/client/v4/zones"* ]]
 printf '%s\n' lookup >> "$CURL_LOG"
 case "$CURL_SCENARIO" in
   empty-zone)
     printf '%s\n' '{"success":true,"result":[]}'
+    ;;
+  multiple-zones)
+    printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"},{"id":"fedcba9876543210fedcba9876543210"}]}'
     ;;
   auth-error)
     if [[ "$*" == *"-fsS"* ]]; then
@@ -72,7 +87,7 @@ case "$CURL_SCENARIO" in
     printf '%s\n' '{"success":false,"errors":[{"message":"SENSITIVE_LOOKUP_HTTP_BODY"}]}'
     ;;
   api-error)
-    printf '%s\n' '{"success":false,"errors":[{"code":10000,"message":"SENSITIVE_LOOKUP_API_BODY"}]}'
+    printf '%s\n' '{"success":false,"errors":[{"code":10000,"message":"SENSITIVE_LOOKUP_API_BODY","success":true}]}'
     ;;
   purge-http-error|purge-api-error)
     printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'
@@ -95,9 +110,19 @@ EOF
 }
 
 run_cloudflare_step() {
-  run env \
+  local token_json='"synthetic-test-token"'
+  if [ "$#" -ge 4 ]; then
+    token_json="$4"
+  fi
+  CF_FIXTURE_JSON="$token_json" awk '
+    /toJSON\(secrets\.CF_API_TOKEN\)/ { print ENVIRON["CF_FIXTURE_JSON"]; substitutions++; next }
+    { print }
+    END { if (substitutions != 1) exit 1 }
+  ' "$CF_TEMPLATE" > "$CF_SCRIPT" || return 1
+  run env -u CF_API_TOKEN -u cf_token \
     DOMAIN=example.com \
-    CF_API_TOKEN=synthetic-test-token \
+    CLOUDFLARE_PURGE_MODE="${2:-required}" \
+    CLOUDFLARE_ZONE="${3:-auto}" \
     CURL_SCENARIO="$1" \
     CURL_LOG="$CURL_LOG" \
     PATH="$CF_BIN:$PATH" \
@@ -233,13 +258,48 @@ assert_cloudflare_outputs_redacted() {
     && grep -A1 '^permissions:$' "$janitor" | grep -qF 'contents: read'
 }
 
-@test "Cloudflare empty zone lookup skips purge successfully with an explicit note" {
+@test "Cloudflare empty zone lookup fails required mode without purging" {
   setup_cloudflare_fixture
   run_cloudflare_step empty-zone
   assert_cloudflare_outputs_redacted \
+    && [ "$status" -ne 0 ] \
+    && [[ "$output" == *"no zone in required mode"* ]] \
+    && [ "$(cat "$CURL_LOG")" = lookup ]
+}
+
+@test "Cloudflare explicit none skips required mode without a token or a request" {
+  setup_cloudflare_fixture
+  run_cloudflare_step empty-zone required none '""'
+  [ "$status" -eq 0 ] \
+    && [[ "$output" == *"cloudflare_zone=none — skipping Cloudflare cache purge."* ]] \
+    && [ ! -e "$CURL_LOG" ]
+}
+
+@test "Cloudflare empty zone lookup still skips in optional mode" {
+  setup_cloudflare_fixture
+  run_cloudflare_step empty-zone optional
+  assert_cloudflare_outputs_redacted \
     && [ "$status" -eq 0 ] \
-    && [[ "$output" == *"NOTE: example.com is not a Cloudflare zone — skipping purge."* ]] \
-    && [ "$(wc -l < "$CURL_LOG")" -eq 1 ]
+    && [[ "$output" == *"skipping optional purge"* ]] \
+    && [ "$(cat "$CURL_LOG")" = lookup ]
+}
+
+@test "Cloudflare ambiguous zone lookup fails without purging" {
+  setup_cloudflare_fixture
+  run_cloudflare_step multiple-zones
+  assert_cloudflare_outputs_redacted \
+    && [ "$status" -ne 0 ] \
+    && [[ "$output" == *"unambiguous zone result"* ]] \
+    && [ "$(cat "$CURL_LOG")" = lookup ]
+}
+
+@test "Cloudflare rejects an invalid token before making a request" {
+  setup_cloudflare_fixture
+  run_cloudflare_step empty-zone required auto '"synthetic-test-token\ninvalid"'
+  [ "$status" -ne 0 ] \
+    && [[ "$output" == *"CF_API_TOKEN has an invalid format"* ]] \
+    && [[ "$output" != *"synthetic-test-token"* ]] \
+    && [ ! -e "$CURL_LOG" ]
 }
 
 @test "Cloudflare authentication error remains a hard failure" {
@@ -291,29 +351,17 @@ assert_cloudflare_outputs_redacted() {
 
 @test "Cloudflare required mode fails closed when CF_API_TOKEN is unset (issue #9)" {
   setup_cloudflare_fixture
-  run env \
-    DOMAIN=example.com \
-    CF_API_TOKEN= \
-    CLOUDFLARE_PURGE_MODE=required \
-    CURL_SCENARIO=empty-zone \
-    CURL_LOG="$CURL_LOG" \
-    PATH="$CF_BIN:$PATH" \
-    bash "$CF_SCRIPT"
+  run_cloudflare_step empty-zone required auto '""'
   [ "$status" -ne 0 ] \
     && [[ "$output" == *"CF_API_TOKEN"* ]] \
-    && [[ "$output" == *"required"* || "$output" == *"not set"* || "$output" == *"forward"* ]]
+    && [[ "$output" == *"required"* ]] \
+    && [ ! -e "$CURL_LOG" ]
 }
 
 @test "Cloudflare optional mode still skips when CF_API_TOKEN is unset" {
   setup_cloudflare_fixture
-  run env \
-    DOMAIN=example.com \
-    CF_API_TOKEN= \
-    CLOUDFLARE_PURGE_MODE=optional \
-    CURL_SCENARIO=empty-zone \
-    CURL_LOG="$CURL_LOG" \
-    PATH="$CF_BIN:$PATH" \
-    bash "$CF_SCRIPT"
+  run_cloudflare_step empty-zone optional auto '""'
   [ "$status" -eq 0 ] \
-    && [[ "$output" == *"skipping Cloudflare cache purge"* ]]
+    && [[ "$output" == *"skipping optional Cloudflare cache purge"* ]] \
+    && [ ! -e "$CURL_LOG" ]
 }

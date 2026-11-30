@@ -54,19 +54,25 @@ on:
       cloudflare_purge:
         description: >
           Post-deploy Cloudflare cache purge mode. `required` (default) fails the
-          job when CF_API_TOKEN is not forwarded — callers must pass
-          `secrets.CF_API_TOKEN` (or inherit it). `optional` keeps the legacy
-          fail-soft skip when the secret is absent. `off` skips purge entirely.
+          job when the token is missing or the zone cannot be found. `optional`
+          allows a missing token or an empty zone result. `off` skips purge.
         required: false
         type: string
         default: required
+      cloudflare_zone:
+        description: >
+          Use `auto` (default) to look up the deployed domain's zone. Set `none`
+          only for domains that do not use Cloudflare. This skips purge even
+          when cloudflare_purge is required.
+        required: false
+        type: string
+        default: auto
     secrets:
       # Declared optional at the secrets: schema level so callers can use
       # `secrets: inherit` or an explicit map. With cloudflare_purge=required
-      # (the default), a missing CF_API_TOKEN fails the purge step — callers must
-      # forward it. Ops Bot notification remains fail-soft when absent.
+      # and cloudflare_zone=auto (the defaults), callers must forward the token.
       CF_API_TOKEN:
-        description: Cloudflare API token (Zone.Zone:Read + Cache Purge:Purge) for the post-deploy cache purge. Required unless cloudflare_purge is optional/off.
+        description: Cloudflare API token (Zone.Zone:Read + Cache Purge:Purge) for the post-deploy cache purge. Required in required purge mode with cloudflare_zone=auto.
         required: false
       OPSBOT_URL:
         description: Ops Bot events endpoint for failure notifications. Optional.
@@ -270,67 +276,91 @@ jobs:
           WEBROOT: ${{ inputs.webroot }}
         run: bash .shared-workflows/scripts/prune-webroot-generations.sh "$WEBROOT"
 
-      - name: Cloudflare cache purge (opt-in)
+      - name: Cloudflare cache purge according to configured mode
         env:
           DOMAIN: ${{ inputs.domain }}
-          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CLOUDFLARE_PURGE_MODE: ${{ inputs.cloudflare_purge }}
+          CLOUDFLARE_ZONE: ${{ inputs.cloudflare_zone }}
         run: |
+          set +x
           set -euo pipefail
-          # Parity with Projects/Websites/deploy.sh Cloudflare purge: after the
-          # origin is updated, Cloudflare keeps serving cached HTML until the edge
-          # cache expires. Purge the deployed domain's zone so direct links reflect
-          # the deploy immediately.
-          # Mode (input cloudflare_purge / CLOUDFLARE_PURGE_MODE):
-          #   required (default) — missing CF_API_TOKEN fails the job (issue #9:
-          #     callers that omit secrets: forwarding used to "succeed" while never
-          #     purging). Rotate a live Zone.Zone:Read + Cache Purge token separately.
-          #   optional — legacy fail-soft skip when the secret is unset.
-          #   off — skip purge entirely.
-          # Non-CF domains (empty zone list) still skip with a note in required/optional.
-          # Runs only after a green health check (this step is unreached on rollback).
           mode="${CLOUDFLARE_PURGE_MODE:-required}"
-          case "${mode}" in
+          zone_mode="${CLOUDFLARE_ZONE:-auto}"
+          case "$mode" in
             required|optional|off) ;;
             *)
-              echo "::error::cloudflare_purge must be required|optional|off (got '${mode}')." >&2
+              echo "::error::cloudflare_purge must be required, optional or off." >&2
               exit 1
               ;;
           esac
-          if [ "${mode}" = "off" ]; then
+          case "$zone_mode" in
+            auto) ;;
+            none)
+              echo "NOTE: cloudflare_zone=none — skipping Cloudflare cache purge."
+              exit 0
+              ;;
+            *)
+              echo "::error::cloudflare_zone must be auto or none." >&2
+              exit 1
+              ;;
+          esac
+          if [ "$mode" = "off" ]; then
             echo "NOTE: cloudflare_purge=off — skipping Cloudflare cache purge."
             exit 0
           fi
-          if [ -z "${CF_API_TOKEN:-}" ]; then
-            if [ "${mode}" = "required" ]; then
-              echo "::error::CF_API_TOKEN is not set but cloudflare_purge=required. Forward secrets.CF_API_TOKEN from the caller (or use secrets: inherit). Do not hide a missing purge behind a green deploy." >&2
-              exit 1
-            fi
-            echo "NOTE: CF_API_TOKEN secret not set — skipping Cloudflare cache purge (edge self-expires)."
-            exit 0
-          fi
-          zones_resp="$(curl -fsS --max-time 20 \
-            "https://api.cloudflare.com/client/v4/zones?name=${DOMAIN}" \
-            -H "Authorization: Bearer ${CF_API_TOKEN}")"
-          if ! printf '%s' "${zones_resp}" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
-            echo "::error::Cloudflare zone lookup did not report success." >&2
+
+          # JSON escapes newlines in the quoted heredoc. Validate the token
+          # alphabet before writing the curl config.
+          unset cf_token
+          if ! cf_token="$(jq -ser 'select(length == 1) | .[0] | strings | select(test("\\A[A-Za-z0-9_-]*\\z"))' 2>/dev/null <<'CLOUDFLARE_TOKEN_JSON'
+          ${{ inputs.cloudflare_zone != 'none' && inputs.cloudflare_purge != 'off' && toJSON(secrets.CF_API_TOKEN) || '""' }}
+          CLOUDFLARE_TOKEN_JSON
+          )"; then
+            echo "::error::CF_API_TOKEN has an invalid format." >&2
             exit 1
           fi
-          zone="$(printf '%s' "${zones_resp}" \
-            | tr -d '\r\n' \
-            | grep -Eo '"id"[[:space:]]*:[[:space:]]*"[0-9a-f]{32}"' \
-            | head -1 | grep -Eo '[0-9a-f]{32}' || true)"
-          if [ -z "${zone}" ]; then
-            echo "NOTE: ${DOMAIN} is not a Cloudflare zone — skipping purge."
+          if [ -z "$cf_token" ]; then
+            if [ "$mode" = "required" ]; then
+              echo "::error::CF_API_TOKEN is not set but cloudflare_purge=required. Forward it from the caller." >&2
+              exit 1
+            fi
+            echo "NOTE: CF_API_TOKEN is not set — skipping optional Cloudflare cache purge."
             exit 0
           fi
-          echo "Purging Cloudflare cache for ${DOMAIN} (zone ${zone}) ..."
-          resp="$(curl -fsS --max-time 30 -X POST \
+
+          cloudflare_request() {
+            curl --disable --config - -fsS "$@" \
+              < <(printf 'header = "Authorization: Bearer %s"\n' "$cf_token")
+          }
+
+          zones_resp="$(cloudflare_request --max-time 20 --get \
+            --data-urlencode "name=$DOMAIN" "https://api.cloudflare.com/client/v4/zones")"
+          if ! zone="$(jq -ser '
+            select(length == 1) | .[0]
+            | select(.success == true and (.result | type) == "array") | .result
+            | if length == 0 then ""
+              elif length == 1 then .[0].id | strings | select(test("\\A[0-9a-f]{32}\\z"))
+              else empty
+              end
+          ' 2>/dev/null <<< "$zones_resp")"; then
+            echo "::error::Cloudflare zone lookup did not report success and an unambiguous zone result." >&2
+            exit 1
+          fi
+          if [ -z "$zone" ]; then
+            if [ "$mode" = "required" ]; then
+              echo "::error::Cloudflare zone lookup returned no zone in required mode." >&2
+              exit 1
+            fi
+            echo "NOTE: Cloudflare zone lookup returned no zone — skipping optional purge."
+            exit 0
+          fi
+
+          echo "Purging Cloudflare cache for $DOMAIN (zone $zone) ..."
+          resp="$(cloudflare_request --max-time 30 -X POST \
             "https://api.cloudflare.com/client/v4/zones/${zone}/purge_cache" \
-            -H "Authorization: Bearer ${CF_API_TOKEN}" \
             -H "Content-Type: application/json" \
             --data '{"purge_everything":true}')"
-          if printf '%s' "${resp}" | grep -Eq '"success"[[:space:]]*:[[:space:]]*true'; then
+          if jq -se 'length == 1 and .[0].success == true' >/dev/null 2>&1 <<< "$resp"; then
             echo "Cloudflare cache purged (purge_everything)."
           else
             echo "::error::Cloudflare cache purge did not report success." >&2
