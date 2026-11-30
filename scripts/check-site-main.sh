@@ -39,9 +39,42 @@ if ! cmp -s -- "$response" <(LC_ALL=C tr -d '\000' < "$response"); then
   echo "::error::GitHub returned an invalid caller main ref." >&2
   exit 1
 fi
-if ! tip="$(jq -ser 'select(length == 1) | .[0]
-  | select(.ref == "refs/heads/main" and .object.type == "commit")
-  | .object.sha | strings | select(test("\\A[0-9a-f]{40}\\z"))' "$response" 2>/dev/null)"; then
+if ! tip="$(python3 -I - "$response" 2>/dev/null <<'PY'
+import json
+import re
+import sys
+
+
+def unique_members(pairs):
+    members = {}
+    for key, value in pairs:
+        if key in members:
+            raise ValueError("duplicate JSON member")
+        members[key] = value
+    return members
+
+
+def invalid_constant(value):
+    raise ValueError("non-JSON constant")
+
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as response:
+        ref = json.load(response, object_pairs_hook=unique_members, parse_constant=invalid_constant)
+    if not isinstance(ref, dict) or ref.get("ref") != "refs/heads/main":
+        raise ValueError("invalid main ref")
+    target = ref.get("object")
+    if not isinstance(target, dict) or target.get("type") != "commit":
+        raise ValueError("invalid ref target")
+    sha = target.get("sha")
+    if not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        raise ValueError("invalid commit SHA")
+except (OSError, ValueError, RecursionError):
+    sys.exit(1)
+
+print(sha)
+PY
+)"; then
   echo "::error::GitHub returned an invalid caller main ref." >&2
   exit 1
 fi

@@ -73,16 +73,20 @@ valid_reply() {
   printf '{"ref":"refs/heads/main","object":{"type":"commit","sha":"%s"}}' "$1"
 }
 
-@test "early caller main step gives the credential to the child only on stdin" {
-  work="$BATS_TEST_TMPDIR/checkout"
-  mkdir -p "$work/.shared-workflows/scripts"
-  cp "$scripts/check-site-main.sh" "$work/.shared-workflows/scripts/"
+early_freshness_step() {
   awk '
     /^      - name: Check caller main before deployment authorization/ { in_step = 1; next }
     in_step && /^        run: \|$/ { in_run = 1; next }
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
-  ' "$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml" > "$work/step.sh"
+  ' "$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
+}
+
+@test "early caller main step gives the credential to the child only on stdin" {
+  work="$BATS_TEST_TMPDIR/checkout"
+  mkdir -p "$work/.shared-workflows/scripts"
+  cp "$scripts/check-site-main.sh" "$work/.shared-workflows/scripts/"
+  early_freshness_step > "$work/step.sh"
   cat > "$BATS_TEST_TMPDIR/bin/bash" <<'STUB'
 #!/bin/bash
 set -eu
@@ -103,8 +107,29 @@ STUB
   [ "$(wc -l < "$TRACE")" -eq 1 ]
 }
 
+@test "missing Python fails before caller main authorization for push and manual dispatch" {
+  work="$BATS_TEST_TMPDIR/no-python"
+  mkdir "$work"
+  early_freshness_step > "$work/step.sh"
+  cat > "$work/bash" <<'STUB'
+#!/bin/bash
+printf 'freshness helper started\n' >> "$TRACE"
+STUB
+  chmod +x "$work/bash"
+  export GITHUB_OUTPUT="$work/output"
+  for event in push workflow_dispatch; do
+    run env PATH="$work" GITHUB_EVENT_NAME="$event" CALLER_MAIN_TOKEN_JSON='"synthetic_fixture_token"' \
+      /bin/bash "$work/step.sh"
+    [ "$status" -eq 1 ] || return 1
+    [ "$output" = "::error::python3 is required on the site deploy runner to validate the caller main ref." ] || return 1
+    [ ! -e "$GITHUB_OUTPUT" ] || return 1
+    [ ! -e "$TRACE" ] || return 1
+  done
+}
+
 @test "caller main equality authorizes push and manual dispatch" {
-  export REPLY_BODY="$(valid_reply "$GITHUB_SHA")"
+  export REPLY_BODY
+  REPLY_BODY="$(printf '{"ref":"refs/heads/main","object":{"sha":"%s","type":"commit","url":"https://example.com/commit"},"url":"https://example.com/ref"}' "$GITHUB_SHA")"
   check_freshness
   [ "$status" -eq 0 ]
   [ "$output" = true ]
@@ -136,10 +161,12 @@ STUB
   check_freshness
   [ "$status" -eq 1 ]
   [[ "$output" == *"Could not read the live caller main ref"* ]]
-  export TRANSPORT_ERROR=false HTTP_STATUS=302
-  check_freshness
-  [ "$status" -eq 1 ]
-  [[ "$output" == *"Could not read the live caller main ref"* ]]
+  export TRANSPORT_ERROR=false HTTP_STATUS
+  for HTTP_STATUS in 302 500; do
+    check_freshness
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"Could not read the live caller main ref"* ]] || return 1
+  done
   export HTTP_STATUS=200
   for bad in 'not json' '{}' "$(valid_reply "${GITHUB_SHA::8}")" \
     '{"ref":"refs/heads/other","object":{"type":"commit","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}' \
@@ -149,6 +176,37 @@ STUB
     check_freshness
     [ "$status" -eq 1 ] || return 1
     [[ "$output" == *"invalid caller main ref"* ]] || return 1
+  done
+}
+
+@test "duplicate JSON members fail closed for push and manual dispatch" {
+  export REPLY_BODY GITHUB_EVENT_NAME
+  for GITHUB_EVENT_NAME in push workflow_dispatch; do
+    for REPLY_BODY in \
+      '{"ref":"refs/heads/main","ref":"refs/heads/main","object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}' \
+      '{"ref":"refs/heads/main","object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha":"cccccccccccccccccccccccccccccccccccccccc"}}'; do
+      check_freshness
+      [ "$status" -eq 1 ] || return 1
+      [ "$output" = "::error::GitHub returned an invalid caller main ref." ] || return 1
+    done
+  done
+}
+
+@test "strict ref response rejects malformed JSON, non-object roots and invalid SHA values" {
+  export REPLY_BODY
+  for REPLY_BODY in \
+    '{"ref":' \
+    '[]' \
+    'null' \
+    '{"ref":"refs/heads/main","object":[]}' \
+    '{"ref":"refs/heads/main","object":{"type":"commit"}}' \
+    '{"ref":"refs/heads/main","object":{"type":"commit","sha":true}}' \
+    '{"ref":"refs/heads/main","object":{"type":"commit","sha":["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]}}' \
+    '{"ref":"refs/heads/main","object":{"type":"commit","sha":"gggggggggggggggggggggggggggggggggggggggg"}}' \
+    '{"ref":"refs/heads/main","object":{"type":"commit","sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"extra":NaN}'; do
+    check_freshness
+    [ "$status" -eq 1 ] || return 1
+    [ "$output" = "::error::GitHub returned an invalid caller main ref." ] || return 1
   done
 }
 

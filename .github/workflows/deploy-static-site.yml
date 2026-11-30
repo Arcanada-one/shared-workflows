@@ -125,6 +125,10 @@ jobs:
           caller_main_token_json="${CALLER_MAIN_TOKEN_JSON:-}"
           unset CALLER_MAIN_TOKEN_JSON
           set -euo pipefail
+          if ! command -v python3 >/dev/null 2>&1; then
+            echo "::error::python3 is required on the site deploy runner to validate the caller main ref." >&2
+            exit 1
+          fi
           current="$(bash .shared-workflows/scripts/check-site-main.sh <<< "$caller_main_token_json")"
           [[ "$current" == true || "$current" == false ]]
           printf 'current=%s\n' "$current" >> "$GITHUB_OUTPUT"
