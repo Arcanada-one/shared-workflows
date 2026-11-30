@@ -20,15 +20,17 @@ needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 Pipeline: checkout → live caller main check → disk preflight → optional build →
 source stamps → validate Cloudflare purge inputs → stage → recheck caller main →
 atomic install → origin health and exact revision checks →
-Cloudflare cache purge → prune eligible archives. A failed step triggers the
+Cloudflare cache purge → public generation verification → prune eligible
+archives. A failed step triggers the
 Ops Bot notification.
 
 **Disk controls.** Before dependency installation/build, the workflow warns at
 80% filesystem usage and fails at 90%. The publish rsync excludes dependency and
 cache directories (`node_modules`, `.cache`, `.venv`, and equivalents) at every
-depth while preserving legitimate `dist`/`build` content. After a successful purge or
-explicit skip, it keeps the two newest rollback generations and protects the
-exact predecessor of the current deployment.
+depth while preserving legitimate `dist`/`build` content. After purge and public verification, it keeps the two newest sequenced
+archives, the current predecessor, the newest verified generation and later
+generations. Host-local verification records survive later runs. Archives
+without a trusted sequence remain available.
 
 **Forward-only deployment.** The shared workflow checks the caller's live main
 tip before deployment preparation and again just before the live webroot moves.
@@ -62,8 +64,11 @@ Grant the token `Zone.Zone:Read` and `Cache Purge:Purge` for the target zone.
 HTTP errors, ambiguous zone results and unsuccessful API responses fail the
 workflow. A failed purge leaves a healthy origin and its predecessor in place
 and skips pruning. An origin health failure restores the predecessor from the
-same install. Both bearer credentials reach curl through config on stdin with
-redirect following disabled.
+same install. The public check requires HTTP 200 and the unique attempt
+marker at its HTTPS `.well-known` URL before recording a verified generation.
+A failed public response restores the predecessor. An explicit purge skip does
+not write a verification record or trigger pruning. Both bearer credentials
+reach curl through config on stdin with redirect following disabled.
 
 The post-deploy health check follows redirects (`curl -L`) and accepts any
 final `2xx`: a site whose `/` issues a language/canonical redirect

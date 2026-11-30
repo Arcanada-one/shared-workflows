@@ -186,7 +186,6 @@ jobs:
             exit 1
           fi
           dst="/var/www/${WEBROOT}"
-          sha="${GITHUB_SHA::8}"
           # Re-assert the publish_dir traversal guard here (defence in depth — this
           # step runs even if the build-stamp step is ever reordered/removed). rsync
           # the CONTENTS of ${PUBLISH_DIR}/ into the webroot: '.' (default) = repo
@@ -208,6 +207,8 @@ jobs:
           # staged tree; `set -e` then stops this step before the live webroot is
           # touched.
           bash .shared-workflows/scripts/sync-publish-tree.sh "./${PUBLISH_DIR}" "${next}"
+          source .shared-workflows/scripts/webroot-generation.sh
+          open_webroot_generation_state "$dst"
           # Preserve server-side runtime secrets that live IN the webroot but are
           # NOT in the repo (they are gitignored — e.g. a production .env carrying
           # DB credentials). The repo payload has no .env, so a plain replace would
@@ -231,12 +232,23 @@ jobs:
             exit 0
           fi
           [[ "$current" == true ]]
+          allocate_webroot_generation
+          beacon="${next##*.}"
+          mkdir -p -- "$next/.well-known"
+          # The attempt marker carries no credentials or revision information.
+          (umask 022; set -o noclobber
+            printf '%s' "$generation-$beacon" > "$next/.well-known/shared-deploy-$generation-$beacon.txt"
+          )
           # Retain this staging directory if a rename fails.
           trap - EXIT
           predecessor=
           if [ -d "${dst}" ]; then
-            # The staging suffix keeps each attempt's predecessor distinct.
-            predecessor="${dst}.old.${sha}.${next##*.}"
+            # The sequence denotes retirement, not the age of the archived files.
+            predecessor="${dst}.old.g${generation}"
+            if [ -e "$predecessor" ] || [ -L "$predecessor" ]; then
+              echo "::error::Previous generation archive path already exists." >&2
+              exit 1
+            fi
             mv -T -- "${dst}" "$predecessor"
           fi
           if ! mv -T -- "${next}" "${dst}"; then
@@ -245,8 +257,12 @@ jobs:
             fi
             exit 1
           fi
-          printf 'predecessor=%s\n' "$predecessor" >> "$GITHUB_OUTPUT"
-          printf 'installed=true\n' >> "$GITHUB_OUTPUT"
+          {
+            printf 'predecessor=%s\n' "$predecessor"
+            printf 'generation=%s\n' "$generation"
+            printf 'installed=true\n'
+            printf 'beacon=%s\n' "$beacon"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Health check with rollback
         if: steps.install.outputs.installed == 'true'
@@ -256,6 +272,8 @@ jobs:
           SCHEME: ${{ inputs.health_scheme }}
           PREDECESSOR: ${{ steps.install.outputs.predecessor }}
           RELEASE_SHA: ${{ steps.stamp.outputs.sha }}
+          GENERATION: ${{ steps.install.outputs.generation }}
+          BEACON: ${{ steps.install.outputs.beacon }}
         run: |
           set -euo pipefail
           dst="/var/www/${WEBROOT}"
@@ -278,15 +296,15 @@ jobs:
             ! bash .shared-workflows/scripts/verify-site-origin-sha.sh "$DOMAIN" "$SCHEME" "$RELEASE_SHA"; then
             echo "::error::origin health or revision check failed for ${DOMAIN} — rolling back"
             # Restore the predecessor from this install, never a guess by mtime.
-            if [ -n "$PREDECESSOR" ] && [ -d "$PREDECESSOR" ]; then
-              mv -T -- "$dst" "${dst}.broken.${PREDECESSOR##*.}"
-              mv -T -- "$PREDECESSOR" "$dst"
-            fi
+            source .shared-workflows/scripts/webroot-generation.sh
+            open_webroot_generation_state "$dst"
+            rollback_webroot_generation "$dst" "$PREDECESSOR" "shared-deploy-$GENERATION-$BEACON.txt"
             exit 1
           fi
           echo "health check OK (${code}) for ${DOMAIN}"
 
       - name: Cloudflare cache purge according to configured mode
+        id: purge
         if: steps.install.outputs.installed == 'true' && (steps.cloudflare.outputs.zone != '' || inputs.cloudflare_purge == 'required')
         env:
           DOMAIN: ${{ inputs.domain }}
@@ -298,8 +316,21 @@ jobs:
           ${{ toJSON(secrets.CF_API_TOKEN) }}
           CLOUDFLARE_TOKEN_JSON
 
-      - name: Prune old webroot generations after successful purge or explicit skip
-        if: steps.install.outputs.installed == 'true'
+      - name: Verify the public deployment generation
+        id: public_verify
+        if: steps.install.outputs.installed == 'true' && steps.purge.outcome == 'success'
+        env:
+          DOMAIN: ${{ inputs.domain }}
+          WEBROOT: ${{ inputs.webroot }}
+          GENERATION: ${{ steps.install.outputs.generation }}
+          BEACON: ${{ steps.install.outputs.beacon }}
+          PREDECESSOR: ${{ steps.install.outputs.predecessor }}
+        run: |
+          bash .shared-workflows/scripts/verify-webroot-generation.sh \
+            "$DOMAIN" "$WEBROOT" "$GENERATION" "$BEACON" "$PREDECESSOR"
+
+      - name: Prune old webroot generations after public verification
+        if: steps.public_verify.outcome == 'success'
         env:
           WEBROOT: ${{ inputs.webroot }}
           PRESERVE_GENERATION: ${{ steps.install.outputs.predecessor }}

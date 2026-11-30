@@ -21,12 +21,22 @@ if ! mkdir "$lock_dir" 2>/dev/null; then
   echo "[prune-webroot] another prune is active for $webroot" >&2
   exit 3
 fi
-sorted_tmp=""
-cleanup_lock() {
-  [[ -z "$sorted_tmp" ]] || rm -f "$sorted_tmp"
-  rmdir "$lock_dir" 2>/dev/null || true
-}
-trap cleanup_lock EXIT
+trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+
+source "$(dirname -- "$0")/webroot-generation.sh"
+open_webroot_generation_state "$parent/$webroot"
+latest_verified=
+for entry in "$generation_state/"*; do
+  generation="${entry##*/}"
+  [[ "$generation" =~ ^[0-9]{16}$ ]] || continue
+  [[ -d "$entry" && ! -L "$entry" ]] || exit 2
+  if [[ -e "$entry/verified" || -L "$entry/verified" ]]; then
+    [[ -d "$entry/verified" && ! -L "$entry/verified" ]] || exit 2
+    if [[ -z "$latest_verified" || "$generation" > "$latest_verified" ]]; then
+      latest_verified="$generation"
+    fi
+  fi
+done
 
 records=()
 for candidate in "$parent/$webroot.old."*; do
@@ -35,33 +45,33 @@ for candidate in "$parent/$webroot.old."*; do
     echo "[prune-webroot] refusing non-directory or symlink candidate: $candidate" >&2
     exit 2
   fi
-  case "$candidate" in
-    "$parent/$webroot.old."*) ;;
-    *) echo "[prune-webroot] candidate escaped controlled prefix: $candidate" >&2; exit 2 ;;
-  esac
-  if mtime="$(stat -c %Y "$candidate" 2>/dev/null)"; then :; else mtime="$(stat -f %m "$candidate")"; fi
-  records+=("$mtime"$'\t'"$candidate")
+  retirement="${candidate#"$parent/$webroot.old.g"}"
+  # Legacy archives have no trusted sequence. Keep them.
+  [[ "$retirement" =~ ^[0-9]{16}$ ]] || continue
+  [[ -d "$generation_state/$retirement" ]] || exit 2
+  records+=("$retirement")
 done
 
+if [[ -z "$latest_verified" ]]; then
+  echo "[prune-webroot] no verified generation; retaining all archives"
+  exit 0
+fi
 if (( ${#records[@]} <= retain )); then
-  echo "[prune-webroot] retained ${#records[@]} generation(s); nothing to remove"
+  echo "[prune-webroot] retaining all sequenced archives"
   exit 0
 fi
 
-mapfile_cmd="mapfile"
-if ! command -v "$mapfile_cmd" >/dev/null 2>&1; then
-  sorted_tmp="$(mktemp)"
-  printf '%s\n' "${records[@]}" | sort -rn > "$sorted_tmp"
-  sorted=()
-  while IFS= read -r line; do sorted+=("$line"); done < "$sorted_tmp"
-else
-  mapfile -t sorted < <(printf '%s\n' "${records[@]}" | sort -rn)
-fi
-
+export LC_ALL=C
+mapfile -t sorted < <(printf '%s\n' "${records[@]}" | sort -r)
 for (( index=retain; index<${#sorted[@]}; index++ )); do
-  candidate="${sorted[$index]#*$'\t'}"
+  retirement="${sorted[index]}"
+  # A generation was archived by a later attempt. Its retirement sequence is
+  # strictly greater than its own. The strict comparison conservatively also
+  # protects the immediate predecessor of the most recently verified attempt.
+  [[ "$retirement" < "$latest_verified" ]] || continue
+  candidate="$parent/$webroot.old.g$retirement"
   [[ "$candidate" != "$preserve" ]] || continue
   rm -rf -- "$candidate"
   echo "[prune-webroot] removed $candidate"
 done
-echo "[prune-webroot] retained $retain newest generation(s) and any protected predecessor"
+echo "[prune-webroot] kept the newest verified generation and later archives"

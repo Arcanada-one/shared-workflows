@@ -231,27 +231,23 @@ assert_curl_entry_redacted() {
     && [ ! -e "$BATS_TEST_TMPDIR/dest/.git" ]
 }
 
-@test "pruning retains two newest old generations and ignores live and broken" {
+@test "pruning retains two newest sequenced archives and keeps legacy directories" {
   parent="$BATS_TEST_TMPDIR/www"
-  mkdir -p "$parent/site" "$parent/site.old.111" "$parent/site.old.222" \
-    "$parent/site.old.333" "$parent/site.old.444" "$parent/site.broken.555"
-  touch -t 202601010101 "$parent/site.old.111"
-  touch -t 202602010101 "$parent/site.old.222"
-  touch -t 202603010101 "$parent/site.old.333"
-  touch -t 202604010101 "$parent/site.old.444"
-
+  mkdir -p "$parent/site" "$parent/site.old.legacy" "$parent/site.broken.old"
+  for generation in 0000000000000001 0000000000000002 0000000000000003 0000000000000004; do
+    mkdir -p "$parent/site.old.g$generation" "$parent/.site.deploy-generations/$generation"
+  done
+  mkdir -p "$parent/.site.deploy-generations/0000000000000004/verified"
   run env WEBROOT_PARENT="$parent" bash "$PRUNE_SCRIPT" site
-  [ "$status" -eq 0 ] \
-    && [ ! -e "$parent/site.old.111" ] \
-    && [ ! -e "$parent/site.old.222" ] \
-    && [ -d "$parent/site.old.333" ] \
-    && [ -d "$parent/site.old.444" ] \
-    && [ -d "$parent/site" ] \
-    && [ -d "$parent/site.broken.555" ] \
-    && [ ! -e "$parent/.site.prune.lock" ]
-
-  run env WEBROOT_PARENT="$parent" bash "$PRUNE_SCRIPT" site
-  [ "$status" -eq 0 ] && [ ! -e "$parent/.site.prune.lock" ]
+  [ "$status" -eq 0 ] &&
+    [ ! -e "$parent/site.old.g0000000000000001" ] &&
+    [ ! -e "$parent/site.old.g0000000000000002" ] &&
+    [ -d "$parent/site.old.g0000000000000003" ] &&
+    [ -d "$parent/site.old.g0000000000000004" ] &&
+    [ -d "$parent/site.old.legacy" ] &&
+    [ -d "$parent/site" ] &&
+    [ -d "$parent/site.broken.old" ] &&
+    [ ! -e "$parent/.site.prune.lock" ]
 }
 
 @test "pruning rejects unsafe webroot names without deletion" {
@@ -278,7 +274,7 @@ assert_curl_entry_redacted() {
   [ "$status" -eq 3 ] && [ -d "$parent/site" ]
 }
 
-@test "workflow checks the purge inputs before install and prunes after health and purge" {
+@test "workflow checks purge inputs before install and verifies publicly before pruning" {
   workflow="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
   disk_line="$(grep -n 'Check disk capacity before build' "$workflow" | cut -d: -f1)"
   freshness_line="$(grep -n 'Check caller main before deployment authorization' "$workflow" | cut -d: -f1)"
@@ -288,6 +284,7 @@ assert_curl_entry_redacted() {
   preflight_line="$(grep -n 'Validate Cloudflare purge inputs' "$workflow" | cut -d: -f1)"
   install_line="$(grep -n -- '- name: Atomic install' "$workflow" | cut -d: -f1)"
   purge_line="$(grep -n -- '- name: Cloudflare cache purge' "$workflow" | cut -d: -f1)"
+  public_line="$(grep -n -- '- name: Verify the public deployment generation' "$workflow" | cut -d: -f1)"
   notify_line="$(grep -n -- '- name: Notify Ops Bot on failure' "$workflow" | cut -d: -f1)"
   [ -n "$disk_line" ] \
     && [ -n "$prune_line" ] \
@@ -296,8 +293,11 @@ assert_curl_entry_redacted() {
     && [ "$preflight_line" -lt "$install_line" ] \
     && [ "$install_line" -lt "$health_line" ] \
     && [ "$health_line" -lt "$purge_line" ] \
-    && [ "$purge_line" -lt "$prune_line" ] \
+    && [ "$purge_line" -lt "$public_line" ] \
+    && [ "$public_line" -lt "$prune_line" ] \
     && [ "$prune_line" -lt "$notify_line" ] \
+    && grep -qF "if: steps.purge.outcome == 'success'" "$workflow" \
+    && grep -qF "if: steps.public_verify.outcome == 'success'" "$workflow" \
     && grep -qF 'if: failure()' "$workflow"
 }
 
