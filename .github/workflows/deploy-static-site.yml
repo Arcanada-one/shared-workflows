@@ -325,9 +325,10 @@ jobs:
           GENERATION: ${{ steps.install.outputs.generation }}
           BEACON: ${{ steps.install.outputs.beacon }}
           PREDECESSOR: ${{ steps.install.outputs.predecessor }}
+          RELEASE_SHA: ${{ steps.stamp.outputs.sha }}
         run: |
           bash .shared-workflows/scripts/verify-webroot-generation.sh \
-            "$DOMAIN" "$WEBROOT" "$GENERATION" "$BEACON" "$PREDECESSOR"
+            "$DOMAIN" "$WEBROOT" "$GENERATION" "$BEACON" "$PREDECESSOR" "$RELEASE_SHA"
 
       - name: Prune old webroot generations after public verification
         if: steps.public_verify.outcome == 'success'

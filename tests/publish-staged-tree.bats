@@ -7,6 +7,7 @@ setup() {
   STEP="$BATS_TEST_TMPDIR/install-step.sh"
   WWW="$BATS_TEST_TMPDIR/www"
   WORK="$BATS_TEST_TMPDIR/checkout"
+  RELEASE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
   mkdir -p "$WWW/site" "$WORK/.shared-workflows/scripts" "$BATS_TEST_TMPDIR/bin"
   cp "$BATS_TEST_DIRNAME/../scripts/"{sync-publish-tree,webroot-generation}.sh "$WORK/.shared-workflows/scripts/"
   cp "$BATS_TEST_DIRNAME/../scripts/verify-site-origin-sha.sh" "$WORK/.shared-workflows/scripts/"
@@ -157,8 +158,7 @@ live_site_untouched() {
 @test "failed origin health or wrong full revision restores the exact predecessor" {
   install_step
   [ "$status" -eq 0 ]
-  IFS= read -r predecessor < "$BATS_TEST_TMPDIR/install-output"
-  predecessor="${predecessor#predecessor=}"
+  read_attempt
   mkdir "$WWW/site.old.unrelated"
   printf unrelated > "$WWW/site.old.unrelated/index.html"
   awk '
@@ -167,7 +167,6 @@ live_site_untouched() {
     in_run && /^      - name:/ { exit }
     in_run { sub(/^          /, ""); print }
   ' "$WORKFLOW" | sed "s#\"/var/www/#\"$WWW/#" > "$BATS_TEST_TMPDIR/health.sh"
-  read_attempt
   cat > "$BATS_TEST_TMPDIR/bin/curl" <<'STUB'
 #!/usr/bin/env bash
 if [[ "$*" != *SOURCE_COMMIT ]]; then
@@ -187,7 +186,7 @@ STUB
   for root_status in 503 200; do
     run env WEBROOT=site DOMAIN=example.com SCHEME=http PREDECESSOR="$predecessor" \
       GENERATION="$generation" BEACON="$beacon" \
-      RELEASE_SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ROOT_STATUS="$root_status" \
+      RELEASE_SHA="$RELEASE_SHA" ROOT_STATUS="$root_status" \
       PATH="$BATS_TEST_TMPDIR/bin:$PATH" bash -c 'cd "$1" && bash "$2"' _ "$WORK" "$BATS_TEST_TMPDIR/health.sh"
     [ "$status" -eq 1 ] || return 1
     [ "$(cat "$WWW/site/index.html")" = old-site ] || return 1
@@ -217,6 +216,12 @@ if [[ "$*" == *"/purge_cache"* ]]; then
   exit 0
 fi
 [[ "$1" == --disable && "$2" == --no-location && "$3 $4" == "--proto =https" ]]
+if [[ "${*: -1}" == "https://example.com/SOURCE_COMMIT" ]]; then
+  while [[ "$1" != --output ]]; do shift; done
+  printf '%s' "$PUBLIC_REVISION_BODY" > "$2"
+  printf '%s' "$PUBLIC_REVISION_STATUS"
+  exit 0
+fi
 [[ "${*: -1}" == "https://example.com/.well-known/shared-deploy-$EXPECTED.txt" ]]
 printf '%s\n%s' "$PUBLIC_BODY" "$PUBLIC_STATUS"
 STUB
@@ -226,8 +231,9 @@ STUB
 verify_attempt() {
   run env WEBROOT_PARENT="$WWW" PATH="$BATS_TEST_TMPDIR/bin:$PATH" \
     EXPECTED="$generation-$beacon" PUBLIC_BODY="$1" PUBLIC_STATUS="${2:-200}" \
+    PUBLIC_REVISION_BODY="${3-$RELEASE_SHA$'\n'}" PUBLIC_REVISION_STATUS="${4:-200}" \
     bash "$BATS_TEST_DIRNAME/../scripts/verify-webroot-generation.sh" example.com site \
-      "$generation" "$beacon" "$predecessor"
+      "$generation" "$beacon" "$predecessor" "$RELEASE_SHA"
 }
 
 @test "a later prune preserves the last verified origin across a failed purge" {
@@ -239,6 +245,7 @@ verify_attempt() {
   verified="$generation"
   verify_attempt "$generation-$beacon"
   [ "$status" -eq 0 ]
+  [[ "$output" == *"Public SOURCE_COMMIT verified: $RELEASE_SHA"* ]]
   [ -d "$WWW/.site.deploy-generations/$verified/verified" ]
 
   printf purge-failed-site > "$WORK/index.html"
@@ -252,6 +259,8 @@ verify_attempt() {
     <<<'"synthetic-purge-failure"'
   [ "$status" -eq 1 ]
   [[ "$output" == *"purge did not report success"* ]]
+  [ "$(cat "$WWW/site/index.html")" = purge-failed-site ]
+  [ "$(cat "$protected/index.html")" = verified-site ]
   # A red purge skips verification, so its generation has no verified marker.
   [ ! -e "$WWW/.site.deploy-generations/$unverified/verified" ]
 
@@ -285,4 +294,24 @@ verify_attempt() {
   [ "$status" -eq 1 ]
   [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
   [ "$(cat "$WWW/site/index.html")" = old-site ]
+}
+
+@test "public revision must be the exact full SHA with HTTP 200 before recording verification" {
+  stub_public_readback
+  for case_name in stale extra-bytes no-newline http-redirect; do
+    install_step
+    [ "$status" -eq 0 ]
+    read_attempt
+    case "$case_name" in
+      stale) verify_attempt "$generation-$beacon" 200 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"$'\n' ;;
+      extra-bytes) verify_attempt "$generation-$beacon" 200 "$RELEASE_SHA"$'\n\n' ;;
+      no-newline) verify_attempt "$generation-$beacon" 200 "$RELEASE_SHA" ;;
+      http-redirect) verify_attempt "$generation-$beacon" 200 "$RELEASE_SHA"$'\n' 302 ;;
+    esac
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Public SOURCE_COMMIT did not match"* ]]
+    [ ! -e "$WWW/.site.deploy-generations/$generation/verified" ]
+    [ "$(cat "$WWW/site/index.html")" = old-site ]
+    [ "$(cat "$WWW/site.broken.${predecessor##*.}/index.html")" = new-site ]
+  done
 }

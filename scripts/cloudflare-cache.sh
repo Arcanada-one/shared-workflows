@@ -52,8 +52,11 @@ cloudflare_request() {
 
 case "$operation" in
   lookup)
-    zones_resp="$(cloudflare_request --max-time 20 --get \
-      --data-urlencode "name=$DOMAIN" "https://api.cloudflare.com/client/v4/zones")"
+    if ! zones_resp="$(cloudflare_request --max-time 20 --get \
+      --data-urlencode "name=$DOMAIN" "https://api.cloudflare.com/client/v4/zones")"; then
+      echo "::error::Cloudflare zone lookup request failed." >&2
+      exit 1
+    fi
     if ! zone="$(jq -ser '
       select(length == 1) | .[0]
       | select(.success == true and (.result | type) == "array") | .result

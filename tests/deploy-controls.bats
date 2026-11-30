@@ -118,6 +118,15 @@ case "$CURL_SCENARIO" in
   multiple-zones)
     printf '%s\n' '{"success":true,"result":[{"id":"0123456789abcdef0123456789abcdef"},{"id":"fedcba9876543210fedcba9876543210"}]}'
     ;;
+  malformed-zone)
+    printf '%s\n' '{"success":true,"result":['
+    ;;
+  wrong-zone-type)
+    printf '%s\n' '{"success":true,"result":{"id":"0123456789abcdef0123456789abcdef"}}'
+    ;;
+  lookup-transport-error)
+    exit 28
+    ;;
   auth-error)
     if [[ "$*" == *"-fsS"* ]]; then
       echo 'curl: (22) The requested URL returned error: 401' >&2
@@ -296,7 +305,7 @@ assert_curl_entry_redacted() {
     && [ "$purge_line" -lt "$public_line" ] \
     && [ "$public_line" -lt "$prune_line" ] \
     && [ "$prune_line" -lt "$notify_line" ] \
-    && grep -qF "if: steps.purge.outcome == 'success'" "$workflow" \
+    && grep -qF "if: steps.install.outputs.installed == 'true' && steps.purge.outcome == 'success'" "$workflow" \
     && grep -qF "if: steps.public_verify.outcome == 'success'" "$workflow" \
     && grep -qF 'if: failure()' "$workflow"
 }
@@ -397,6 +406,35 @@ assert_curl_entry_redacted() {
     && [ "$status" -ne 0 ] \
     && [[ "$output" == *"unambiguous zone result"* ]] \
     && [ "$(cat "$CURL_LOG")" = lookup ]
+}
+
+@test "Cloudflare rejects malformed and incorrectly shaped zone results without purging" {
+  setup_cloudflare_fixture
+  for scenario in malformed-zone wrong-zone-type; do
+    run_cloudflare_step "$scenario"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"unambiguous zone result"* ]]
+    [ ! -s "$CF_WORK/lookup-output" ]
+    [ "$(cat "$CURL_LOG")" = lookup ]
+    : > "$CURL_LOG"
+  done
+}
+
+@test "Cloudflare gives a clear lookup diagnostic even when transport exits silently" {
+  setup_cloudflare_fixture
+  run_cloudflare_step lookup-transport-error
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"Cloudflare zone lookup request failed."* ]]
+  [ ! -s "$CF_WORK/lookup-output" ]
+  [ "$(cat "$CURL_LOG")" = lookup ]
+}
+
+@test "Cloudflare off mode skips without contacting the API" {
+  setup_cloudflare_fixture
+  run_cloudflare_step lookup-transport-error off
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"skipped by configuration"* ]]
+  [ ! -e "$CURL_LOG" ]
 }
 
 @test "Cloudflare rejects an invalid token before making a request" {

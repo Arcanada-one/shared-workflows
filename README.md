@@ -20,9 +20,8 @@ needed). Inputs: `domain`, `webroot`, optional `build`, `health_scheme`.
 Pipeline: checkout → live caller main check → disk preflight → optional build →
 source stamps → validate Cloudflare purge inputs → stage → recheck caller main →
 atomic install → origin health and exact revision checks →
-Cloudflare cache purge → public generation verification → prune eligible
-archives. A failed step triggers the
-Ops Bot notification.
+Cloudflare cache purge → public generation and revision verification → prune eligible
+archives. A failed step triggers the Ops Bot notification.
 
 **Disk controls.** Before dependency installation/build, the workflow warns at
 80% filesystem usage and fails at 90%. The publish rsync excludes dependency and
@@ -65,8 +64,10 @@ HTTP errors, ambiguous zone results and unsuccessful API responses fail the
 workflow. A failed purge leaves a healthy origin and its predecessor in place
 and skips pruning. An origin health failure restores the predecessor from the
 same install. The public check requires HTTP 200 and the unique attempt
-marker at its HTTPS `.well-known` URL before recording a verified generation.
-A failed public response restores the predecessor. An explicit purge skip does
+marker at its HTTPS `.well-known` URL, plus HTTP 200 and the exact full SHA at
+the public HTTPS `SOURCE_COMMIT` URL. The workflow logs the observed SHA and
+records the verified generation before pruning. A failed public readback
+restores the predecessor when one exists. An explicit purge skip does
 not write a verification record or trigger pruning. Both bearer credentials
 reach curl through config on stdin with redirect following disabled.
 
