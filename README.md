@@ -43,7 +43,8 @@ builds default to the caller commit. For a cross-repository build, pass the
 verified public revision as `public_source_sha`. Existing matching stamps are
 preserved byte for byte. A caller can supply `SOURCE_COMMIT`, the canonical PHP
 stamp written by `scripts/write-build-info.sh`, or both. Conflicting or
-noncanonical stamps fail before install. Before purging
+noncanonical stamps fail before install. The PHP stamp answers 404 only when
+requested directly; a page that includes it still receives `build_sha`. Before purging
 the edge, the workflow requires the exact `SOURCE_COMMIT` from the loopback
 origin with HTTP 200. Configure the origin to serve that file directly.
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **fix(deploy-static-site):** the generated `build-info.php` now refuses only a
+  direct web request for itself (`get_included_files()[0] === __FILE__`). The
+  previous guard required every caller to define `CUBRIM_ENTRY`, so any PHP site
+  that includes the stamp from its own pages answered 404 with an empty body on
+  every page under web SAPI. CLI behaviour is unchanged. A caller that commits
+  its own `build-info.php` must match the new canonical stamp byte for byte.
 - **fix(deploy-static-site)!:** the publish sync now refuses to deploy when the
   files it would copy include a dot-named entry (a `.git` file, `.env*`,
   `.gitignore`, a tool directory, `.DS_Store`). Only a real `.well-known/`

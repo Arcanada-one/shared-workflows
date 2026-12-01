@@ -18,6 +18,12 @@ setup() {
   printf ref > "$BATS_TEST_TMPDIR/source/.git/HEAD"
 }
 
+teardown() {
+  if [ -n "${PHP_SERVER_PID:-}" ]; then
+    kill "$PHP_SERVER_PID" 2>/dev/null || true
+  fi
+}
+
 extract_curl_step() {
   local workflow="$BATS_TEST_DIRNAME/../.github/workflows/deploy-static-site.yml"
   awk -v step="$1" -v key="$3" '
@@ -387,7 +393,46 @@ PYTHON
   grep -qF "PHP_SAPI !== 'cli'" "$publish/build-info.php"
   grep -qF "http_response_code(404)" "$publish/build-info.php"
   grep -qF "build_sha" "$publish/build-info.php"
+  grep -qxF "if (PHP_SAPI !== 'cli' && get_included_files()[0] === __FILE__) {" "$publish/build-info.php"
+  run grep -qF "CUBRIM_ENTRY" "$publish/build-info.php"
+  [ "$status" -eq 1 ]
   [ "$(cat "$publish/SOURCE_COMMIT")" = deadbeefdeadbeefdeadbeefdeadbeefdeadbeef ]
+}
+
+@test "generated build stamp serves an including page and refuses a direct web request" {
+  command -v php >/dev/null 2>&1 || skip "php is not on this runner; web-SAPI behaviour not exercised here"
+  command -v curl >/dev/null 2>&1 || skip "curl is not on this runner; web-SAPI behaviour not exercised here"
+  sha=0123456789abcdef0123456789abcdef01234567
+  site="$BATS_TEST_TMPDIR/site"
+  mkdir -p "$site"
+  run bash -c 'cd "$1" && bash "$2" site "$3"' \
+    _ "$BATS_TEST_TMPDIR" "$BATS_TEST_DIRNAME/../scripts/write-build-info.sh" "$sha"
+  [ "$status" -eq 0 ]
+  # A named entry page, not index.php: php -S without a router falls back to
+  # index.php, so only a route-specific marker proves which script answered.
+  cat > "$site/page.php" <<'PHP'
+<?php
+$config = [];
+require __DIR__ . '/build-info.php';
+echo 'PAGE_MARKER:' . $config['build_sha'];
+PHP
+  port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+  php -S "127.0.0.1:$port" -t "$site" >"$BATS_TEST_TMPDIR/php-server.log" 2>&1 &
+  PHP_SERVER_PID=$!
+  for _ in $(seq 1 50); do
+    curl -s -o /dev/null "http://127.0.0.1:$port/" && break
+    kill -0 "$PHP_SERVER_PID" 2>/dev/null || { cat "$BATS_TEST_TMPDIR/php-server.log" >&2; false; }
+    sleep 0.1
+  done
+
+  page_status="$(curl -s -o "$BATS_TEST_TMPDIR/page.body" -w '%{http_code}' "http://127.0.0.1:$port/page.php")"
+  direct_status="$(curl -s -o "$BATS_TEST_TMPDIR/direct.body" -w '%{http_code}' "http://127.0.0.1:$port/build-info.php")"
+  kill "$PHP_SERVER_PID"; wait "$PHP_SERVER_PID" 2>/dev/null || true; PHP_SERVER_PID=
+
+  [ "$page_status" = 200 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/page.body")" = "PAGE_MARKER:$sha" ]
+  [ "$direct_status" = 404 ]
+  [ ! -s "$BATS_TEST_TMPDIR/direct.body" ]
 }
 
 @test "janitor workflow restricts execution to the trusted private caller" {
