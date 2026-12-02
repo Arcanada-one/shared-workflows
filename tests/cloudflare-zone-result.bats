@@ -42,3 +42,14 @@ STUB
   [ "$(cat "$LOOKUPS")" = $'lookup\nlookup' ]
   [ ! -e "$GITHUB_OUTPUT" ]
 }
+
+@test "a runner without jq gets a named error and makes no Cloudflare request" {
+  export ZONE_RESULT='{"success":true,"result":[]}'
+  ! PATH="$BATS_TEST_TMPDIR/bin" command -v jq
+  PATH="$BATS_TEST_TMPDIR/bin" run /bin/bash "$BATS_TEST_DIRNAME/../scripts/cloudflare-cache.sh" lookup <<<'"synthetic-zone-fixture"'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"jq is required for the Cloudflare cache step"* ]]
+  [[ "$output" != *synthetic-zone-fixture* ]]
+  [ ! -e "$LOOKUPS" ]
+  [ ! -e "$GITHUB_OUTPUT" ]
+}

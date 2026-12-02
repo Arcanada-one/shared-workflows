@@ -20,8 +20,18 @@ if [[ "${GITHUB_REF:-}" != refs/heads/main ||
   exit 1
 fi
 
-if ! api_token="$(jq -ser 'select(length == 1) | .[0] | strings | select(test("\\A[A-Za-z0-9_]+\\z"))' 2>/dev/null)"; then
-  echo "::error::Could not read the GitHub credential for the caller main check." >&2
+if ! command -v jq >/dev/null 2>&1; then
+  echo "::error::jq is required for the caller main check and was not found on this runner." >&2
+  exit 1
+fi
+
+# A real Actions github.token is longer than 300 characters and contains '-' and '.'
+# (measured on arcana-www-arcanada, 2026-12-02). The allowed set excludes only what
+# could break out of the quoted curl config header below: quotes, backslashes,
+# whitespace and control characters. jq stderr stays discarded here because a jq
+# error message can quote a fragment of its input, and this input is the credential.
+if ! api_token="$(jq -ser 'select(length == 1) | .[0] | strings | select(test("\\A[A-Za-z0-9_.-]{1,4096}\\z"))' 2>/dev/null)"; then
+  echo "::error::The GitHub credential for the caller main check is not a single JSON string of token characters." >&2
   exit 1
 fi
 export -n api_token
@@ -41,7 +51,7 @@ if ! cmp -s -- "$response" <(LC_ALL=C tr -d '\000' < "$response"); then
 fi
 if ! tip="$(jq -ser 'select(length == 1) | .[0]
   | select(.ref == "refs/heads/main" and .object.type == "commit")
-  | .object.sha | strings | select(test("\\A[0-9a-f]{40}\\z"))' "$response" 2>/dev/null)"; then
+  | .object.sha | strings | select(test("\\A[0-9a-f]{40}\\z"))' "$response")"; then
   echo "::error::GitHub returned an invalid caller main ref." >&2
   exit 1
 fi
