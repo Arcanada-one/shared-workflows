@@ -26,6 +26,11 @@ if [ "$operation" = lookup ]; then
   fi
 fi
 
+if ! command -v jq >/dev/null 2>&1; then
+  echo "::error::jq is required for the Cloudflare cache step and was not found on this runner." >&2
+  exit 1
+fi
+
 if ! cf_token="$(jq -ser 'select(length == 1) | .[0] | strings | select(test("\\A[A-Za-z0-9_-]*\\z"))' 2>/dev/null)"; then
   echo "::error::CF_API_TOKEN has an invalid format." >&2
   exit 1

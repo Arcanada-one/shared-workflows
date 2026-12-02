@@ -14,7 +14,7 @@ setup() {
 #!/bin/bash
 set -eu
 [[ "$1" == --disable ]]
-[[ "$*" != *synthetic_fixture_token* ]]
+[[ "$*" != *synthetic_fixture_token* && "$*" != *"${EXPECTED_TOKEN:-synthetic_fixture_token}"* ]]
 [[ " $* " != *" --location "* && " $* " != *" --location-trusted "* ]]
 url="${@: -1}"
 arguments="$*"
@@ -37,7 +37,7 @@ case "$url" in
     ;;
   https://api.github.com/repos/example/site/git/ref/heads/main)
     if IFS= read -r line; then
-      [[ "$line" == 'header = "Authorization: Bearer synthetic_fixture_token"' ]]
+      [[ "$line" == "header = \"Authorization: Bearer ${EXPECTED_TOKEN:-synthetic_fixture_token}\"" ]]
     else
       exit 95
     fi
@@ -239,5 +239,61 @@ STUB
   export GITHUB_REF=refs/heads/main GITHUB_EVENT_NAME=schedule
   check_freshness
   [ "$status" -eq 1 ]
+  [ ! -e "$TRACE" ]
+}
+
+# The real Actions token measured on arcana-www-arcanada on 2026-12-02 was 377
+# characters with the ghs_ prefix and three characters from '-' and '.'. This
+# synthetic value has that shape; a guard that allows only [A-Za-z0-9_] fails it.
+real_shape_token() {
+  local body
+  body="$(printf 'Ab9_%.0s' {1..93})"
+  printf 'ghs_%s-%s.%s-%s' "${body:0:120}" "${body:120:120}" "${body:240:100}" "${body:340:30}"
+}
+
+@test "a token with the measured real shape is accepted and sent unchanged" {
+  export EXPECTED_TOKEN="$(real_shape_token)"
+  [ "${#EXPECTED_TOKEN}" -eq 377 ]
+  export REPLY_BODY="$(valid_reply "$GITHUB_SHA")"
+  run bash "$scripts/check-site-main.sh" <<< "\"$EXPECTED_TOKEN\""
+  [ "$status" -eq 0 ]
+  [ "$output" = true ]
+  [ "$(cat "$TRACE")" = https://api.github.com/repos/example/site/git/ref/heads/main ]
+}
+
+@test "a malformed credential fails closed before any request and is never printed" {
+  export REPLY_BODY="$(valid_reply "$GITHUB_SHA")"
+  for bad in '' 'not json' '""' '"secret part"' '"secret\"part"' '"secret\\part"' \
+    '"secret\npart"' '"secret\u0000part"' '123' '["secretpart"]' '"secretpart""secretpart"' \
+    "\"$(printf 'x%.0s' {1..4097})\""; do
+    run bash "$scripts/check-site-main.sh" <<< "$bad"
+    [ "$status" -eq 1 ] || return 1
+    [[ "$output" == *"credential for the caller main check is unusable: "* ]] || return 1
+    [[ "$output" != *secret* && "$output" != *xxxx* ]] || return 1
+    [ ! -e "$TRACE" ] || return 1
+  done
+}
+
+@test "an unusable credential is diagnosed by type, length and disallowed count only" {
+  diagnose() {
+    run bash "$scripts/check-site-main.sh" <<< "$1"
+    [ "$status" -eq 1 ] && [[ "$output" == *"unusable: $2."* ]] && [[ "$output" != *secret* ]] && [ ! -e "$TRACE" ]
+  }
+  diagnose 'not json' 'not JSON'
+  diagnose '' '0 JSON values'
+  diagnose '"secretpart""secretpart"' '2 JSON values'
+  diagnose '["secretpart"]' 'a JSON array'
+  diagnose '"secret part"' 'a string of length 11 with 1 disallowed characters'
+  diagnose '"secret\u0000part\nx"' 'a string of length 13 with 2 disallowed characters'
+  diagnose '""' 'a string of length 0 with 0 disallowed characters'
+}
+
+@test "a runner without jq gets a named error and makes no request" {
+  export REPLY_BODY="$(valid_reply "$GITHUB_SHA")"
+  ! PATH="$BATS_TEST_TMPDIR/bin" command -v jq
+  PATH="$BATS_TEST_TMPDIR/bin" run /bin/bash "$scripts/check-site-main.sh" <<< '"synthetic_fixture_token"'
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"jq is required for the caller main check"* ]]
+  [[ "$output" != *synthetic_fixture_token* ]]
   [ ! -e "$TRACE" ]
 }
