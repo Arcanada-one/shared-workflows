@@ -29,11 +29,22 @@ fi
 # (measured on arcana-www-arcanada, 2026-12-02). The allowed set excludes only what
 # could break out of the quoted curl config header below: quotes, backslashes,
 # whitespace and control characters. jq stderr stays discarded here because a jq
-# error message can quote a fragment of its input, and this input is the credential.
-if ! api_token="$(jq -ser 'select(length == 1) | .[0] | strings | select(test("\\A[A-Za-z0-9_.-]{1,4096}\\z"))' 2>/dev/null)"; then
-  echo "::error::The GitHub credential for the caller main check is not a single JSON string of token characters." >&2
+# error message can quote a fragment of its input, and this input is the credential;
+# the diagnosis names the input's type, length and disallowed-character count only.
+if ! result="$(jq -sr '
+    if length != 1 then "bad \(length) JSON values"
+    elif (.[0] | type) != "string" then "bad a JSON \(.[0] | type)"
+    elif (.[0] | test("\\A[A-Za-z0-9_.-]{1,4096}\\z")) then "ok \(.[0])"
+    else "bad a string of length \(.[0] | length) with \(.[0] | [scan("[^A-Za-z0-9_.-]")] | length) disallowed characters"
+    end' 2>/dev/null)"; then
+  result="bad not JSON"
+fi
+if [[ "$result" != "ok "* ]]; then
+  echo "::error::The GitHub credential for the caller main check is unusable: ${result#bad }." >&2
   exit 1
 fi
+api_token="${result#ok }"
+unset result
 export -n api_token
 response="$(mktemp)"
 trap 'rm -f -- "$response"' EXIT

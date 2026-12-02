@@ -268,10 +268,24 @@ real_shape_token() {
     "\"$(printf 'x%.0s' {1..4097})\""; do
     run bash "$scripts/check-site-main.sh" <<< "$bad"
     [ "$status" -eq 1 ] || return 1
-    [[ "$output" == *"not a single JSON string of token characters"* ]] || return 1
+    [[ "$output" == *"credential for the caller main check is unusable: "* ]] || return 1
     [[ "$output" != *secret* && "$output" != *xxxx* ]] || return 1
     [ ! -e "$TRACE" ] || return 1
   done
+}
+
+@test "an unusable credential is diagnosed by type, length and disallowed count only" {
+  diagnose() {
+    run bash "$scripts/check-site-main.sh" <<< "$1"
+    [ "$status" -eq 1 ] && [[ "$output" == *"unusable: $2."* ]] && [[ "$output" != *secret* ]] && [ ! -e "$TRACE" ]
+  }
+  diagnose 'not json' 'not JSON'
+  diagnose '' '0 JSON values'
+  diagnose '"secretpart""secretpart"' '2 JSON values'
+  diagnose '["secretpart"]' 'a JSON array'
+  diagnose '"secret part"' 'a string of length 11 with 1 disallowed characters'
+  diagnose '"secret\u0000part\nx"' 'a string of length 13 with 2 disallowed characters'
+  diagnose '""' 'a string of length 0 with 0 disallowed characters'
 }
 
 @test "a runner without jq gets a named error and makes no request" {
